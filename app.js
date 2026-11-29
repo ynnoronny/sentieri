@@ -3,7 +3,9 @@
   var G = window.Geo;
   var API = 'https://hiking.waymarkedtrails.org/api/v1';
   var OVERPASS = 'https://overpass-api.de/api/interpreter';
+  var DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
   var DEFAULT_CENTER = [43.810, 11.832]; // Foreste Casentinesi
+  var EMPTY = { type: 'FeatureCollection', features: [] };
   var $ = function (id) { return document.getElementById(id); };
 
   // ---------------- storage ----------------
@@ -18,9 +20,11 @@
   var lastPos = load('pos', null);        // [lat, lng]
   var favs = load('fav', []);             // route ids
   var draft = load('draft', []);          // route ids for a combined walk
+  var sun = !!load('sun', false);
+  var mapKind = load('mapKind', 'map');   // 'map' | 'sat'
+  var view3d = !!load('d3', false);
   function saveRoutes() {
     if (!save('routes', routes)) {
-      // storage full: drop the oldest routes that are not active or offline
       var ids = Object.keys(routes).sort(function (a, b) { return (routes[a].used || 0) - (routes[b].used || 0); });
       for (var i = 0; i < ids.length && !save('routes', routes); i++) {
         if ((!active || String(active.id) !== ids[i]) && !offline[ids[i]]) delete routes[ids[i]];
@@ -36,18 +40,15 @@
   var toastT;
   function toast(msg, ms) {
     var t = $('toast'); t.textContent = msg; t.hidden = false;
-    clearTimeout(toastT); toastT = setTimeout(function () { t.hidden = true; }, ms || 3000);
+    clearTimeout(toastT); toastT = setTimeout(function () { t.hidden = true; }, ms || 2800);
   }
-  function flagHTML(ref) {
-    return '<span class="flag"><span></span><b>' + esc(ref || '·') + '</b><span></span></span>';
-  }
+  function flagHTML(ref) { return '<span class="flag"><span></span><b>' + esc(ref || '·') + '</b><span></span></span>'; }
   function flagOf(r) { return r.isGiro ? '<span class="flag giro"><span></span><b>giro</b><span></span></span>' : flagHTML(r.ref); }
   var DIRS = ['nord', 'nord-est', 'est', 'sud-est', 'sud', 'sud-ovest', 'ovest', 'nord-ovest'];
   function bearingTxt(a, b) {
     var p1 = a[0] * Math.PI / 180, p2 = b[0] * Math.PI / 180, dl = (b[1] - a[1]) * Math.PI / 180;
     var y = Math.sin(dl) * Math.cos(p2), x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
-    var deg = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
-    return DIRS[Math.round(deg / 45) % 8];
+    return DIRS[Math.round(((Math.atan2(y, x) * 180 / Math.PI + 360) % 360) / 45) % 8];
   }
   function isFav(id) { return favs.indexOf(String(id)) >= 0; }
   function toggleFav(id) {
@@ -58,9 +59,19 @@
   }
   function diffHTML(d) { return d ? '<span class="diff ' + esc(d) + '">' + esc(d) + '</span>' : ''; }
   function kmTxt(m) { var f = G.fmtKm(m); return f.n + ' ' + f.u; }
-  function minTxt(min) { var f = G.fmtMin(min); return (f.n + ' ' + f.u).trim(); }
+  function minTxt(min) {
+    if (min < 60) return min + ' min';
+    var h = Math.floor(min / 60), m = min % 60;
+    return h + ' h' + (m ? ' ' + (m < 10 ? '0' : '') + m + "'" : '');
+  }
+  function timeHTML(min) {
+    if (min < 60) return min + ' <small>min</small>';
+    var h = Math.floor(min / 60), m = min % 60;
+    return h + '<small> h </small>' + (m < 10 ? '0' : '') + m + "<small>'</small>";
+  }
   var DIFF_TXT = { T: 'Turistico', E: 'Escursionistico', EE: 'Per esperti', EEA: 'Esperti con attrezzatura' };
-
+  var GROUP_TXT = { LWN: 'Sentiero locale', RWN: 'Itinerario regionale', NWN: 'Itinerario nazionale', IWN: 'Itinerario internazionale' };
+  var ORDER = { LWN: 0, RWN: 1, NWN: 2, IWN: 3 };
   function splitName(name) {
     var parts = String(name || '').split(/\s+[-–—]\s+|\s*→\s*/);
     return parts.length >= 2 ? [parts[0], parts[parts.length - 1]] : [null, null];
@@ -69,45 +80,97 @@
     var s = splitName(r.name);
     return { from: r.from || s[0] || 'inizio del sentiero', to: r.to || s[1] || 'fine del sentiero' };
   }
+  function proj(ll) {
+    return [ll[1] * 20037508.34 / 180, Math.log(Math.tan((90 + ll[0]) * Math.PI / 360)) / (Math.PI / 180) * 20037508.34 / 180];
+  }
+  function bboxAround(c, m) { var p = proj(c); return [p[0] - m, p[1] - m, p[0] + m, p[1] + m].map(function (v) { return v.toFixed(0); }).join(','); }
+  function bboxOf(line, padM) {
+    var s = 90, w = 180, n = -90, e = -180;
+    line.forEach(function (p) { s = Math.min(s, p[0]); n = Math.max(n, p[0]); w = Math.min(w, p[1]); e = Math.max(e, p[1]); });
+    var dl = (padM || 0) / 110540, dn = (padM || 0) / (111320 * Math.cos(s * Math.PI / 180));
+    return [s - dl, w - dn, n + dl, e + dn];
+  }
+  var running = 0, waiting = [];
+  function queue(fn) {
+    return new Promise(function (res) { waiting.push(function () { return Promise.resolve().then(fn).then(res, function () { res(null); }); }); pump(); });
+  }
+  function pump() { while (running < 4 && waiting.length) { running++; waiting.shift()().then(function () { running--; pump(); }); } }
 
-  // ---------------- screens ----------------
+  // ---------------- screens: panes in the bottom panel, full screens on top ----------------
+  var PANES = { home: 1, here: 1, near: 1, route: 1, zone: 1, mine: 1, giro: 1 };
   var current = null, backStack = [];
   function show(name, noPush) {
     if (current && current !== name && !noPush) backStack.push(current);
-    document.querySelectorAll('.screen').forEach(function (s) { s.hidden = s.id !== 'scr-' + name; });
+    if (name === 'home') backStack = [];
     current = name;
-    window.scrollTo(0, 0);
-    if (name === 'walk') { renderWalk(); startGps(); } else if (name !== 'junction' && name !== 'sos') { stopGps(); }
+    var isPane = !!PANES[name];
+    document.querySelectorAll('.pane').forEach(function (p) { p.hidden = p.id !== 'pane-' + name; });
+    document.querySelectorAll('.full').forEach(function (s) { s.hidden = s.id !== 'scr-' + name; });
+    closeLayers(); closeSearch();
+    if (isPane) {
+      initMap();
+      $('sheetBody').scrollTop = 0;
+      setSheet(name === 'home' || name === 'here' ? 'low' : 'mid');
+      showRouteOnMap(name === 'route' && cardRoute ? cardRoute : activeRoute(), false);
+      if (name !== 'here' && name !== 'zone') markTap(null);
+    } else {
+      $('scr-' + name).scrollTop = 0;
+    }
+    if (name === 'walk') renderWalk();
     if (name === 'home') renderHome();
   }
   function back() {
     var prev = backStack.pop();
-    if (prev === 'map') {
-      // came here from the map: go back to the same spot of the map, with its list
-      show(backStack.pop() || (active ? 'walk' : 'home'), true);
-      reopenMap();
-      return;
-    }
-    if (!prev) prev = active ? 'walk' : 'home';
-    show(prev, true);
-  }
-  // leave the map for another screen, remembering to come back to it
-  function fromMap(go) {
-    $('mapLayer').hidden = true;
-    go();
-    backStack.push('map');
-  }
-  function reopenMap() {
-    $('mapLayer').hidden = false;
-    $('mapSheet').hidden = !$('mapSheet').childElementCount;
-    stopGps();
-    setTimeout(function () { if (map) map.invalidateSize(); }, 50);
+    show(prev || 'home', true);
   }
   document.addEventListener('click', function (e) {
     var go = e.target.closest('[data-go]');
-    if (go) { e.preventDefault(); var n = go.getAttribute('data-go'); if (n === 'prepare') openPrepare(); else if (n === 'giro') openGiro(); else show(n); return; }
-    if (e.target.closest('[data-back]')) { e.preventDefault(); back(); }
+    if (go) { e.preventDefault(); var n = go.getAttribute('data-go'); if (n === 'near') openNear(); else if (n === 'giro') openGiro(); else show(n); return; }
+    if (e.target.closest('[data-back]')) { e.preventDefault(); back(); return; }
+    if (e.target.closest('.sunbtn')) { setSun(!sun); }
   });
+
+  // ---------------- the panel: three heights, drag or tap the handle ----------------
+  var sheet = $('sheet'), sheetState = 'low';
+  function topLimit() { var s = $('searchForm').getBoundingClientRect(); return Math.max(70, s.bottom + 12); }
+  function sheetPx(state) {
+    var vh = window.innerHeight;
+    if (state === 'high') return Math.round(vh - topLimit());
+    if (state === 'mid') return Math.round(vh * 0.56);
+    var pane = document.querySelector('.pane:not([hidden])');
+    var need = (pane ? pane.scrollHeight : 200) + 26 + 18 + safeBottom();
+    return Math.max(150, Math.min(need, Math.round(vh * 0.48)));
+  }
+  function safeBottom() { var v = parseFloat(getComputedStyle($('sheetBody')).paddingBottom); return isNaN(v) ? 16 : v - 16; }
+  function setSheet(state) {
+    sheetState = state;
+    var h = sheetPx(state);
+    document.documentElement.style.setProperty('--sheet-h', h + 'px');
+  }
+  function refitLow() { if (sheetState === 'low' && PANES[current]) setSheet('low'); }
+  (function () {
+    var g = $('grab'), y0 = 0, h0 = 0, moved = false, dragging = false;
+    g.addEventListener('pointerdown', function (e) {
+      dragging = true; moved = false; y0 = e.clientY; h0 = sheet.getBoundingClientRect().height;
+      sheet.classList.add('dragging'); g.setPointerCapture(e.pointerId);
+    });
+    g.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      var dy = y0 - e.clientY; if (Math.abs(dy) > 6) moved = true;
+      var h = Math.max(120, Math.min(window.innerHeight - topLimit(), h0 + dy));
+      document.documentElement.style.setProperty('--sheet-h', h + 'px');
+    });
+    function end(e) {
+      if (!dragging) return; dragging = false; sheet.classList.remove('dragging');
+      if (!moved) { setSheet(sheetState === 'high' ? 'mid' : 'high'); return; }
+      var h = sheet.getBoundingClientRect().height, best = 'low', bd = Infinity;
+      ['low', 'mid', 'high'].forEach(function (s) { var d = Math.abs(sheetPx(s) - h); if (d < bd) { bd = d; best = s; } });
+      setSheet(best);
+    }
+    g.addEventListener('pointerup', end); g.addEventListener('pointercancel', end);
+    g.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSheet(sheetState === 'high' ? 'mid' : 'high'); } });
+  })();
+  window.addEventListener('resize', function () { if (PANES[current]) setSheet(sheetState); });
 
   // ---------------- Waymarked + OSM data ----------------
   function fetchRoute(id) {
@@ -132,14 +195,9 @@
           }).catch(function () {}),
           fetchPois(r).catch(function () {})
         ]);
-      }).then(function () {
-        routes[r.id] = r; saveRoutes();
-        return r;
-      });
+      }).then(function () { routes[r.id] = r; saveRoutes(); return r; });
     });
   }
-
-  // Douglas–Peucker-ish thinning by minimum spacing, keeps storage small.
   function simplify(line, minM) {
     if (line.length < 3) return line;
     var out = [line[0]];
@@ -147,14 +205,6 @@
     out.push(line[line.length - 1]);
     return out.map(function (p) { return [+p[0].toFixed(6), +p[1].toFixed(6)]; });
   }
-
-  function bboxOf(line, padM) {
-    var s = 90, w = 180, n = -90, e = -180;
-    line.forEach(function (p) { s = Math.min(s, p[0]); n = Math.max(n, p[0]); w = Math.min(w, p[1]); e = Math.max(e, p[1]); });
-    var dl = (padM || 0) / 110540, dn = (padM || 0) / (111320 * Math.cos(s * Math.PI / 180));
-    return [s - dl, w - dn, n + dl, e + dn];
-  }
-
   function fetchPois(r) {
     if (!r.line.length) return Promise.resolve();
     var b = bboxOf(r.line, 150).map(function (v) { return v.toFixed(5); }).join(',');
@@ -177,15 +227,13 @@
         else if (t.waterway === 'waterfall') type = 'fall';
         else return;
         var s = G.snap(r.line, cum, ll);
-        var maxOff = type === 'hut' || type === 'peak' ? 150 : 60;
-        if (s.off > maxOff) return;
-        pois.push({ type: type, name: t.name || '', ele: t.ele ? Math.round(parseFloat(t.ele)) : null, ll: [+ll[0].toFixed(6), +ll[1].toFixed(6)], along: Math.round(s.along), drinkable: t.drinking_water });
+        if (s.off > (type === 'hut' || type === 'peak' ? 150 : 60)) return;
+        pois.push({ type: type, name: t.name || '', ele: t.ele ? Math.round(parseFloat(t.ele)) : null, ll: [+ll[0].toFixed(6), +ll[1].toFixed(6)], along: Math.round(s.along) });
       });
       pois.sort(function (a, b) { return a.along - b.along; });
       r.pois = pois;
     });
   }
-
   var POI_LABEL = { water: 'Fonte', hut: 'Rifugio', shelter: 'Riparo', post: 'Palina', peak: 'Cima', fall: 'Cascata' };
   function poiIcon(type) {
     switch (type) {
@@ -203,9 +251,8 @@
   }
 
   // ---------------- the walk ----------------
-  var walk = null; // computed view of the active route
+  var walk = null;
   function activeRoute() { return active && routes[active.id]; }
-
   function computeWalk(pos) {
     var r = activeRoute(); if (!r || !r.line.length) return null;
     var cum = r._cum || (r._cum = G.cumulative(r.line));
@@ -221,7 +268,6 @@
       .filter(function (x) { return x.d > -15; }).sort(function (a, b) { return a.d - b.d; });
     return { r: r, cum: cum, prof: prof, dir: dir, len: len, along: along, off: s ? s.off : null, remaining: remaining, climb: cl, minutes: minutes, ahead: ahead, endAlong: endAlong };
   }
-
   function renderWalk() {
     var r = activeRoute();
     if (!r) { show('home', true); return; }
@@ -230,26 +276,29 @@
     $('wFlag').innerHTML = flagOf(r);
     $('wDest').textContent = r.roundtrip ? 'Anello da ' + e.from : 'Verso ' + (dir > 0 ? e.to : e.from);
     $('wSub').textContent = (r.isGiro ? r.name : r.roundtrip ? 'giro ad anello' : 'da ' + (dir > 0 ? e.from : e.to)) + (r.diff ? ' · ' + (DIFF_TXT[r.diff] || r.diff) : '');
+    renderNet();
     if (!walk) return;
     var k = G.fmtKm(walk.remaining); $('sKm').textContent = k.n; $('sKmU').textContent = k.u;
     $('sUp').textContent = walk.climb ? walk.climb.up : '–';
-    var tm = G.fmtMin(walk.minutes); $('sTime').textContent = tm.n; $('sTimeU').textContent = tm.u;
+    $('sTime').innerHTML = timeHTML(walk.minutes);
 
-    // where am I: entering, on the trail, or away from it
+    // one place only for "where am I" and, if needed, the way to the trail
     var ent = $('wEntry'), startName = dir > 0 ? e.from : e.to;
     var done = Math.abs(walk.along - (dir > 0 ? 0 : walk.len));
-    ent.classList.remove('away');
-    if (!gpsOn) { ent.classList.add('away'); ent.textContent = 'Il GPS è spento: tocca qui per attivarlo e vedere dove sei.'; }
-    else if (!lastPos) ent.textContent = 'Cerco la tua posizione…';
-    else if (walk.off > 3000) { ent.classList.add('away'); ent.textContent = 'Sei a ' + kmTxt(walk.off) + ' dal sentiero. I numeri qui sotto valgono dalla partenza, ' + startName + '.'; }
+    ent.className = 'entry';
+    if (!gpsOn) {
+      ent.className = 'entry away';
+      ent.innerHTML = '<span>Il GPS è spento: l\'app non vede dove sei.</span><button class="btn" data-act="gps">Attiva il GPS</button>';
+    } else if (!lastPos) ent.textContent = 'Cerco la tua posizione…';
     else if (walk.off > 60) {
-      ent.classList.add('away');
-      ent.textContent = 'Raggiungi il sentiero: ' + kmTxt(walk.off) + ' verso ' + bearingTxt(lastPos, G.pointAt(r.line, walk.cum, walk.along)) +
-        (done > 100 ? '. Lo prendi a ' + kmTxt(done) + ' da ' + startName + '.' : ', vicino a ' + startName + '.');
-    }
-    else ent.textContent = done < 100 ? 'Sei alla partenza, a ' + startName + '. Buon cammino.' : 'Sei sul sentiero · fatti ' + kmTxt(done) + ' da ' + startName + ' (' + Math.round(done / walk.len * 100) + '%)';
+      ent.className = 'entry away';
+      var far = walk.off > 3000;
+      ent.innerHTML = '<span>' + esc(far
+        ? 'Sei a ' + kmTxt(walk.off) + ' dal sentiero. I numeri qui sotto valgono dalla partenza, ' + startName + '.'
+        : 'Sei fuori sentiero: è a ' + kmTxt(walk.off) + ' verso ' + bearingTxt(lastPos, G.pointAt(r.line, walk.cum, walk.along)) + '.') +
+        '</span><button class="btn" data-act="guide">Portami al sentiero</button>';
+    } else ent.textContent = done < 100 ? 'Sei alla partenza, a ' + startName + '. Buon cammino.' : 'Sei sul sentiero · fatti ' + kmTxt(done) + ' da ' + startName + ' (' + Math.round(done / walk.len * 100) + '%)';
 
-    // next guidepost / junction
     var nj = walk.ahead.filter(function (x) { return x.p.type === 'post' && x.d < 700; })[0];
     var njb = $('nextJunction');
     if (nj) {
@@ -260,7 +309,6 @@
       njb.onclick = function () { openJunction(nj); };
     } else njb.hidden = true;
 
-    // ahead list: two points + arrival
     var ul = $('ahead'); ul.innerHTML = '';
     walk.ahead.filter(function (x) { return x.p.type !== 'post' && x.d > 20; }).slice(0, 2).forEach(function (x) {
       var li = document.createElement('li');
@@ -270,24 +318,22 @@
     var li = document.createElement('li');
     li.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" class="ic" aria-hidden="true"><path d="M5 21V4M5 4h11l-2 4 2 4H5"/></svg><span class="grow">Arrivo · ' + esc(dir > 0 ? e.to : e.from) + '</span><span class="d">' + esc(kmTxt(walk.remaining)) + '</span>';
     ul.appendChild(li);
-
     renderMini();
-    renderStatus();
   }
-
-  function renderStatus() {
-    var chip = $('offChip'), r = activeRoute();
-    var isOff = r && offline[r.id];
-    chip.className = 'chip' + (isOff || navigator.onLine ? ' ok' : '');
-    $('offTxt').textContent = isOff ? 'Zona offline' : navigator.onLine ? 'Online' : 'Senza rete';
-    $('gpsTxt').textContent = gpsOn ? 'GPS ogni ' + (gpsEvery < 60 ? gpsEvery + ' s' : gpsEvery / 60 + ' min') : 'GPS spento · attiva';
-    $('gpsTxt').classList.toggle('off', !gpsOn);
+  // status shown only when something needs attention
+  function renderNet() {
+    var c = $('netChip'), r = activeRoute();
+    if (navigator.onLine) { c.hidden = true; return; }
+    c.hidden = false;
+    var saved = r && offline[r.id];
+    c.className = 'chip ' + (saved ? 'ok' : 'warn');
+    c.textContent = saved ? 'Senza rete · zona salvata' : 'Senza rete · zona non salvata';
   }
-
   function renderMini() {
     var svg = $('miniSvg'), box = svg.getBoundingClientRect();
-    var W = Math.max(200, box.width || 350), H = Math.max(120, box.height || 200), pad = 22;
-    var r = walk.r, line = r.line;
+    var W = Math.max(200, box.width || 350), H = Math.max(120, box.height || 190), pad = 22;
+    var r = walk.r, line = r.line, css = getComputedStyle(document.documentElement);
+    var cFg = css.getPropertyValue('--fg').trim(), cBg = css.getPropertyValue('--bg').trim(), cDim = css.getPropertyValue('--dim').trim();
     var b = bboxOf(line, 0), lat0 = (b[0] + b[2]) / 2, kx = Math.cos(lat0 * Math.PI / 180);
     var sx = (b[3] - b[1]) * kx || 1e-6, sy = (b[2] - b[0]) || 1e-6;
     var sc = Math.min((W - pad * 2) / sx, (H - pad * 2) / sy);
@@ -299,55 +345,47 @@
     var here = G.pointAt(line, cum, walk.along);
     var a = line.slice(0, cut).concat([here]), z = [here].concat(line.slice(cut));
     var done = walk.dir > 0 ? a : z, todo = walk.dir > 0 ? z : a;
-    var html = '<rect width="' + W + '" height="' + H + '" fill="none"/>';
-    for (var i = 1; i < 5; i++) html += '<path d="M0 ' + (H * i / 5) + ' C ' + W * .3 + ' ' + (H * i / 5 - 18) + ', ' + W * .6 + ' ' + (H * i / 5 + 18) + ', ' + W + ' ' + (H * i / 5 - 6) + '" fill="none" stroke="#1d221b" stroke-width="1.5"/>';
-    if (done.length > 1) html += '<path d="' + path(done) + '" fill="none" stroke="#ecebe4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>';
-    if (todo.length > 1) html += '<path d="' + path(todo) + '" fill="none" stroke="#d3352b" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 7"/>';
+    var html = '';
+    if (done.length > 1) html += '<path d="' + path(done) + '" fill="none" stroke="' + cDim + '" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>';
+    if (todo.length > 1) html += '<path d="' + path(todo) + '" fill="none" stroke="#d3352b" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>';
     (r.pois || []).forEach(function (p) {
       var q = P(p.ll);
-      if (p.type === 'water' || p.type === 'fall') html += '<circle cx="' + q[0] + '" cy="' + q[1] + '" r="3.5" fill="#7fb3e6"/>';
-      else if (p.type === 'hut' || p.type === 'shelter') html += '<rect x="' + (q[0] - 4) + '" y="' + (q[1] - 4) + '" width="8" height="8" fill="#ecebe4"/>';
-      else if (p.type === 'post') html += '<circle cx="' + q[0] + '" cy="' + q[1] + '" r="2.5" fill="#f2c94c"/>';
+      if (p.type === 'water' || p.type === 'fall') html += '<circle cx="' + q[0] + '" cy="' + q[1] + '" r="4" fill="#4c9be8"/>';
+      else if (p.type === 'hut' || p.type === 'shelter') html += '<rect x="' + (q[0] - 4) + '" y="' + (q[1] - 4) + '" width="8" height="8" fill="' + cFg + '"/>';
+      else if (p.type === 'post') html += '<circle cx="' + q[0] + '" cy="' + q[1] + '" r="3" fill="#e0a800"/>';
     });
     var endP = P(walk.dir > 0 ? line[line.length - 1] : line[0]);
-    html += '<circle cx="' + endP[0] + '" cy="' + endP[1] + '" r="6" fill="#0d0f0c" stroke="#ecebe4" stroke-width="2.5"/>';
+    html += '<circle cx="' + endP[0] + '" cy="' + endP[1] + '" r="6" fill="' + cBg + '" stroke="' + cFg + '" stroke-width="2.5"/>';
     if (lastPos && walk.off != null && walk.off < 3000) {
       var me = P(lastPos);
-      html += '<circle cx="' + me[0] + '" cy="' + me[1] + '" r="15" fill="#4c8fe8" fill-opacity=".2"/><circle cx="' + me[0] + '" cy="' + me[1] + '" r="6.5" fill="#4c8fe8" stroke="#0d0f0c" stroke-width="2.5"/>';
+      html += '<circle cx="' + me[0] + '" cy="' + me[1] + '" r="15" fill="#4c8fe8" fill-opacity=".22"/><circle cx="' + me[0] + '" cy="' + me[1] + '" r="6.5" fill="#1a6fe8" stroke="' + cBg + '" stroke-width="2.5"/>';
     }
     svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
     svg.innerHTML = html;
   }
-
   $('btnFlip').onclick = function () {
     if (!active) return;
     active.dir = -(active.dir || 1); save('active', active);
     renderWalk(); toast('Direzione invertita.');
   };
-  $('btnMore').onclick = function () { show('home'); };
-  $('walkBack').onclick = function () { var r = activeRoute(); if (r) { routeDir[r.id] = active.dir; openRoute(r.id); } else show('home'); };
-  $('gpsTxt').onclick = function () { if (!gpsOn) fix(null, true); else show('home'); };
-  $('wEntry').onclick = function () { if (!gpsOn) fix(null, true); else if (walk && walk.off > 60) openMap(); };
-  $('rowStop').onclick = function () {
-    if (this.dataset.sure !== '1') { this.dataset.sure = '1'; this.textContent = 'Sicuro? Tocca di nuovo per terminare'; return; }
-    this.dataset.sure = ''; this.textContent = 'Termina il cammino';
-    active = null; save('active', null); backStack = []; renderHome(); toast('Cammino terminato.');
-  };
-  $('btnOpenMap').onclick = function () { openMap(); };
-  $('homeMap').onclick = function () { openMap(); };
-  $('homeNear').onclick = function () {
-    if (lastPos && gpsOn) { openPrepare(); return; }
-    toast('Cerco la tua posizione…');
-    fix(function (p) { openPrepare(p || undefined); }, true);
-  };
-  $('homeMine').onclick = function () { openMine(); };
-  $('resume').onclick = function () { backStack = []; show('walk'); };
-  window.addEventListener('online', renderStatus); window.addEventListener('offline', renderStatus);
+  function walkToMap() {
+    show('home');
+    var r = activeRoute();
+    if (r) { showRouteOnMap(r, !lastPos); if (lastPos) fitGuideOrMe(); }
+  }
+  $('btnMap').onclick = walkToMap;
+  $('miniBtn').onclick = walkToMap;
+  $('wEntry').addEventListener('click', function (e) {
+    var b = e.target.closest('[data-act]'); if (!b) return;
+    if (b.dataset.act === 'gps') fix(null, true);
+    if (b.dataset.act === 'guide') walkToMap();
+  });
+  window.addEventListener('online', function () { if (current === 'walk') renderNet(); });
+  window.addEventListener('offline', function () { if (current === 'walk') renderNet(); });
 
   // ---------------- GPS (interval, battery-friendly) ----------------
-  var gpsTimer = null, gpsBusy = false;
-  var gpsCbs = [];
-  // force = asked by a tap: turns the GPS on and makes the phone show its permission prompt.
+  var gpsTimer = null, gpsBusy = false, gpsCbs = [];
+  // force = asked by a tap: turns the GPS on and lets the phone show its permission prompt.
   function fix(cb, force) {
     if (!('geolocation' in navigator)) { gpsDenied = true; renderGps('Questo browser non dà accesso alla posizione.'); if (cb) cb(null); return; }
     if (!gpsOn && !force) { if (cb) cb(null); return; }
@@ -362,17 +400,17 @@
       lastPos = [p.coords.latitude, p.coords.longitude]; lastPos.acc = p.coords.accuracy;
       save('pos', [lastPos[0], lastPos[1]]);
       renderGps();
-      if (first) { toast('GPS attivo.'); if (current === 'walk') startGps(); }
+      if (first) { toast('GPS attivo.'); startGps(); }
       if (current === 'walk') renderWalk();
-      if (mapReady) updateMapMe();
+      updateMapMe();
       done(lastPos);
     }, function (err) {
       if (err.code === 1) {
         gpsOn = false; gpsDenied = true; save('gpsOn', false); stopGps();
-        renderGps('Il telefono ha bloccato la posizione per questo sito e non lo chiede più da solo. Per sbloccarla: apri la pagina in Safari, tocca l\'icona a sinistra dell\'indirizzo › Impostazioni sito web › Posizione › Consenti. Se usi l\'icona sulla Home, toglila e riaggiungila da Safari.');
-        if (current !== 'home') toast('Posizione bloccata dal telefono: vedi il menu.', 4000);
+        renderGps('Il telefono ha bloccato la posizione per questo sito e non la chiede più da solo. Per sbloccarla: apri la pagina in Safari, tocca l\'icona a sinistra dell\'indirizzo › Impostazioni sito web › Posizione › Consenti. Se usi l\'icona sulla Home, toglila e riaggiungila da Safari.');
+        if (current !== 'home') toast('Posizione bloccata dal telefono: vedi il pannello della mappa.', 4000);
       } else {
-        if (force) { gpsOn = true; save('gpsOn', true); }
+        if (force) { gpsOn = true; save('gpsOn', true); startGps(); }
         renderGps(null, 'Attiva · cerco il segnale, meglio all\'aperto');
       }
       if (current === 'walk') renderWalk();
@@ -388,33 +426,37 @@
     var hb = $('gpsHelp');
     if (help) { hb.textContent = help; hb.hidden = false; } else if (gpsOn || help === '') hb.hidden = true;
     document.querySelectorAll('#gpsSeg button').forEach(function (b) { b.classList.toggle('on', +b.dataset.gps === gpsEvery); });
-    if (current === 'walk') renderStatus();
+    if (current === 'home') refitLow();
   }
   $('gpsSwitch').onclick = function () {
     if (gpsOn) {
       gpsOn = false; save('gpsOn', false); stopGps();
       lastPos = null; save('pos', null);
-      if (meMarker && mapReady) { map.removeLayer(meMarker); meMarker = null; }
+      updateMapMe();
       renderGps('');
     } else fix(null, true);
   };
+  $('gpsSeg').addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (!b) return;
+    gpsEvery = +b.dataset.gps; save('gps', gpsEvery); renderGps(); startGps();
+  });
   function startGps() {
-    stopGps(); if (!gpsOn) return; fix();
+    stopGps(); if (!gpsOn) return;
     gpsTimer = setInterval(function () { if (!document.hidden) fix(); }, gpsEvery * 1000);
   }
   function stopGps() { if (gpsTimer) clearInterval(gpsTimer); gpsTimer = null; }
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && current === 'walk') fix(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && gpsOn) fix(); });
 
   // ---------------- junction ----------------
   function openJunction(x) {
     var r = walk.r, e = ends(r), p = x.p;
     $('jHead').textContent = 'Palina' + (p.ele ? ' · ' + p.ele + ' m' : '') + (p.name ? ' · ' + p.name : '');
     $('jTitle').textContent = 'Resta sul ' + (r.ref || 'sentiero');
-    var fromAlong = p.along, rem = Math.abs(walk.endAlong - fromAlong);
-    var cl = G.climb(walk.prof, fromAlong, walk.endAlong);
+    var rem = Math.abs(walk.endAlong - p.along);
+    var cl = G.climb(walk.prof, p.along, walk.endAlong);
     var mins = G.walkMinutes(rem / 1000, cl ? cl.up : 0, cl ? cl.down : 0);
     $('jMine').innerHTML = flagHTML(r.ref) + '<div class="t"><b>' + esc(walk.dir > 0 ? e.to : e.from) + '</b><span>' + esc(kmTxt(rem)) + ' · ' + esc(minTxt(mins)) + '</span></div>' +
-      '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="#f2c94c" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     $('jNote').textContent = cl ? 'Da qui all\'arrivo: ' + kmTxt(rem) + (cl.up ? ', ' + cl.up + ' m di salita' : '') + (cl.down ? (cl.up ? ' e ' : ', ') + cl.down + ' m di discesa' : '') + '.' : '';
     var others = $('jOthers'); others.innerHTML = '<div class="dim small">Cerco gli altri sentieri che passano qui…</div>';
     show('junction');
@@ -429,11 +471,6 @@
           others.appendChild(d);
         });
       }).catch(function () { others.innerHTML = '<div class="dim small">Senza rete non vedo gli altri sentieri di questo incrocio.</div>'; });
-  }
-  function proj(ll) {
-    var x = ll[1] * 20037508.34 / 180;
-    var y = Math.log(Math.tan((90 + ll[0]) * Math.PI / 360)) / (Math.PI / 180) * 20037508.34 / 180;
-    return [x, y];
   }
 
   // ---------------- SOS (press and hold) ----------------
@@ -453,7 +490,6 @@
   sosBtn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
   sosBtn.addEventListener('keydown', function (e) { if ((e.key === 'Enter' || e.key === ' ') && !e.repeat && !sosT) sosStart(e); });
   sosBtn.addEventListener('keyup', function (e) { if (e.key === 'Enter' || e.key === ' ') sosCancel(); });
-
   function fmtCoord(v, pos, neg) { return Math.abs(v).toFixed(5).replace('.', ',') + '° ' + (v >= 0 ? pos : neg); }
   function openSos() {
     show('sos');
@@ -477,8 +513,7 @@
   }
   $('sosShare').onclick = function () {
     var t = sosText(); if (!t) { toast('Aspetto la posizione…'); return; }
-    if (navigator.share) navigator.share({ text: t }).catch(function () {});
-    else copy(t);
+    if (navigator.share) navigator.share({ text: t }).catch(function () {}); else copy(t);
   };
   $('sosCopy').onclick = function () { var t = sosText(); if (t) copy(t); };
   function copy(t) {
@@ -486,11 +521,10 @@
     else toast(t, 8000);
   }
 
-  // ---------------- menu / search ----------------
+  // ---------------- home pane ----------------
   function renderHome() {
     var r = activeRoute();
     $('resume').hidden = !r;
-    $('homeTitle').hidden = !!r;
     $('rowStop').hidden = !r;
     if (r) {
       var en = ends(r);
@@ -498,22 +532,28 @@
       $('resName').textContent = r.roundtrip ? 'Anello da ' + en.from : 'Verso ' + (active.dir > 0 ? en.to : en.from);
     }
     renderGps();
-    if (gpsOn && !gpsBusy) fix();
+    refitLow();
   }
-  $('gpsSeg').addEventListener('click', function (e) {
-    var b = e.target.closest('button'); if (!b) return;
-    gpsEvery = +b.dataset.gps; save('gps', gpsEvery); renderGps();
-  });
-  $('q').addEventListener('input', function () { if (!this.value) $('searchRes').hidden = true; });
+  $('homeNear').onclick = function () { openNear(); };
+  $('homeMine').onclick = function () { openMine(); };
+  $('resume').onclick = function () { show('walk'); };
+  $('rowStop').onclick = function () {
+    if (this.dataset.sure !== '1') { this.dataset.sure = '1'; this.textContent = 'Sicuro? Tocca di nuovo per terminare'; return; }
+    this.dataset.sure = ''; this.textContent = 'Termina il cammino';
+    active = null; save('active', null); showRouteOnMap(null); renderHome(); toast('Cammino terminato.');
+  };
 
+  // ---------------- search (top bar) ----------------
   var searchSeq = 0;
+  function closeSearch() { $('searchRes').hidden = true; }
+  $('q').addEventListener('input', function () { if (!this.value) closeSearch(); });
   $('searchForm').addEventListener('submit', function (ev) {
     ev.preventDefault();
     var q = $('q').value.trim(); if (!q) return;
-    $('q').blur();
+    $('q').blur(); closeLayers();
     var seq = ++searchSeq, box = $('searchRes');
     box.hidden = false; box.innerHTML = '<div class="dim small">Cerco…</div>';
-    var c = lastPos || DEFAULT_CENTER, ql = q.toLowerCase();
+    var c = mapCenter(), ql = q.toLowerCase();
     var near = getJSON(API + '/list/by_area?limit=100&bbox=' + bboxAround(c, 15000)).then(function (r) {
       return (r.results || []).filter(function (it) { return (it.ref && it.ref.toLowerCase() === ql) || (it.name && it.name.toLowerCase().indexOf(ql) >= 0); });
     }).catch(function () { return []; });
@@ -525,14 +565,14 @@
       function head(t) { var h = document.createElement('div'); h.className = 'reshead'; h.textContent = t; box.appendChild(h); }
       var nearL = all[0].filter(function (it) { return !seen[it.id] && (seen[it.id] = 1); });
       var farL = all[1].filter(function (it) { return !seen[it.id] && (seen[it.id] = 1); });
-      if (nearL.length) { head('Sentieri vicini'); nearL.slice(0, 8).forEach(function (it) { box.appendChild(routeRow(it)); }); }
+      if (nearL.length) { head('Sentieri in zona'); nearL.slice(0, 8).forEach(function (it) { box.appendChild(routeRow(it)); }); }
       if (all[2].length) {
         head('Luoghi');
         all[2].forEach(function (pl) {
           var b = document.createElement('button'); b.className = 'rcard';
           var parts = (pl.display_name || '').split(', ');
           b.innerHTML = '<div class="name">' + esc(pl.name || parts[0]) + '</div><div class="sub">' + esc(parts.slice(1, 4).join(', ')) + '</div>';
-          b.onclick = function () { openZone([+pl.lat, +pl.lon], pl.name || parts[0]); };
+          b.onclick = function () { closeSearch(); openZone([+pl.lat, +pl.lon], pl.name || parts[0]); };
           box.appendChild(b);
         });
       }
@@ -544,45 +584,64 @@
     var b = document.createElement('div'); b.className = 'rcard'; b.setAttribute('role', 'button'); b.tabIndex = 0;
     b.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') b.onclick(); });
     b.innerHTML = '<div class="top">' + flagHTML(it.ref) + '<div class="grow"><div class="name">' + esc(it.name || 'Sentiero') + '</div></div></div>';
-    b.onclick = function () { openRoute(it.id); };
+    b.onclick = function () { closeSearch(); openRoute(it.id); };
     return b;
   }
-  function bboxAround(c, m) {
-    var p = proj(c); return [p[0] - m, p[1] - m, p[0] + m, p[1] + m].map(function (v) { return v.toFixed(0); }).join(',');
-  }
 
-  // ---------------- prepare (nearby) ----------------
-  function openPrepare(center, label) {
-    var c = center || lastPos || (mapReady ? [map.getCenter().lat, map.getCenter().lng] : DEFAULT_CENTER);
-    $('prepWhere').textContent = label ? 'Intorno a ' + label : (lastPos && (!center || center === lastPos)) ? 'Intorno a te' : 'Foreste Casentinesi';
-    var list = $('prepList');
+  // ---------------- trails nearby: sorted by distance, with climb and time ----------------
+  function openNear(center, label) {
+    var c = center, lbl;
+    if (!c) {
+      if (lastPos && gpsOn && (!mapReady || map.getBounds().contains([lastPos[1], lastPos[0]]))) { c = lastPos; lbl = 'Intorno a te'; }
+      else { c = mapCenter(); lbl = 'Nella zona che stai guardando'; }
+    }
+    $('nearWhere').textContent = label ? 'Intorno a ' + label : lbl;
+    var list = $('nearList');
     list.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
-    if (current !== 'prepare') show('prepare');
+    if (current !== 'near') show('near');
     var zc = document.createElement('button'); zc.className = 'rcard zonecard';
     zc.innerHTML = '<div class="top"><svg viewBox="0 0 24 24" width="22" height="22" class="ic yellow" aria-hidden="true"><path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg><div class="grow"><div class="name">Scopri la zona</div><div class="sub">Paesaggio, luoghi, piante e animali</div></div></div>';
     zc.onclick = function () { openZone(c, label); };
+    var meHere = c === lastPos;
     getJSON(API + '/list/by_area?limit=40&bbox=' + bboxAround(c, 5000)).then(function (res) {
       var items = (res.results || []).filter(function (it) { return it.group === 'LWN' || it.group === 'RWN'; });
       if (!items.length) items = res.results || [];
-      items = items.slice(0, 14);
-      list.innerHTML = items.length ? '' : '<div class="empty">Nessun sentiero segnato entro 5 km. Prova dalla mappa.</div>';
-      list.insertBefore(zc, list.firstChild);
-      items.forEach(function (it) {
-        var b = document.createElement('button'); b.className = 'rcard';
-        b.innerHTML = '<div class="top">' + flagHTML(it.ref) + '<div class="grow"><div class="name">' + esc(it.name || 'Sentiero') + '</div><div class="sub" data-sub>…</div></div><span data-diff></span></div><div class="facts" data-facts></div>';
-        b.onclick = function () { openRoute(it.id); };
-        list.appendChild(b);
-        queue(function () {
-          return getJSON(API + '/details/relation/' + it.id).then(function (d) {
-            var t = d.tags || {}, len = (d.route && d.route.length) || d.official_length;
-            var e = ends({ name: d.name, from: t.from, to: t.to });
-            b.querySelector('[data-sub]').textContent = (t.from || t.to) ? e.from + ' → ' + e.to : (GROUP_TXT[d.group] || '');
-            b.querySelector('[data-diff]').outerHTML = diffHTML(t.cai_scale);
-            var f = [];
-            if (len) f.push(kmTxt(len));
-            if (t.roundtrip === 'yes') f.push('ad anello');
-            b.querySelector('[data-facts]').innerHTML = f.map(function (x) { return '<span>' + esc(x) + '</span>'; }).join('');
-          }).catch(function () { b.querySelector('[data-sub]').textContent = ''; });
+      items = items.slice(0, 15);
+      if (!items.length) { list.innerHTML = '<div class="empty">Nessun sentiero segnato entro 5 km. Sposta la mappa e riprova.</div>'; list.insertBefore(zc, list.firstChild); return; }
+      return Promise.all(items.map(function (it) {
+        return queue(function () { return getJSON(API + '/details/relation/' + it.id).then(function (d) { return { it: it, d: d }; }); })
+          .then(function (x) { return x || { it: it, d: null }; });
+      })).then(function (rows) {
+        if (current !== 'near') return;
+        rows.forEach(function (x) {
+          var lines = x.d ? G.collectLines(x.d.route) : [];
+          x.line = G.chain(lines);
+          x.dist = Infinity;
+          if (x.line.length > 1) x.dist = G.snap(x.line, G.cumulative(x.line), c).off;
+          x.len = x.d ? ((x.d.route && x.d.route.length) || x.d.official_length || (x.line.length > 1 ? G.cumulative(x.line).pop() : 0)) : 0;
+        });
+        rows.sort(function (a, b) { return a.dist - b.dist; });
+        list.innerHTML = '';
+        list.appendChild(zc);
+        rows.forEach(function (x) {
+          var it = x.it, d = x.d || {}, t = d.tags || {};
+          var b = document.createElement('button'); b.className = 'rcard';
+          var e = ends({ name: d.name || it.name, from: t.from, to: t.to });
+          var distTxt = x.dist === Infinity ? '' : x.dist < 80 ? (meHere ? 'Ci sei sopra' : 'Passa qui') : 'a ' + kmTxt(x.dist) + (meHere ? ' da te' : '');
+          b.innerHTML = '<div class="top">' + flagHTML(it.ref) + '<div class="grow"><div class="name">' + esc(d.name || it.name || 'Sentiero') + '</div>' +
+            '<div class="sub">' + esc([distTxt, (t.from || t.to) && !sameName(d.name || it.name, e) ? e.from + ' → ' + e.to : ''].filter(Boolean).join(' · ')) + '</div></div>' + diffHTML(t.cai_scale) + '</div>' +
+            '<div class="facts">' + (x.len ? '<span>' + esc(kmTxt(x.len)) + '</span>' : '') + '<span data-up></span><span data-time>' + (x.len ? esc('≈ ' + minTxt(G.walkMinutes(x.len / 1000, 0, 0))) : '') + '</span></div>';
+          b.onclick = function () { openRoute(it.id); };
+          list.appendChild(b);
+          if (x.line.length > 1) {
+            queue(function () { return getJSON(API + '/details/relation/' + it.id + '/way-elevation'); }).then(function (ev) {
+              if (!ev) return;
+              var cum = G.cumulative(x.line), prof = G.profile(x.line, cum, G.parseElevation(ev));
+              var cl = G.climb(prof, 0, cum[cum.length - 1]); if (!cl) return;
+              b.querySelector('[data-up]').textContent = cl.up >= cl.down || !cl.down ? '+' + cl.up + ' m' : '−' + cl.down + ' m';
+              b.querySelector('[data-time]').textContent = minTxt(G.walkMinutes(x.len / 1000, cl.up, cl.down));
+            });
+          }
         });
       });
     }).catch(function () {
@@ -590,41 +649,40 @@
       list.innerHTML = '<div class="empty">' + (navigator.onLine ? 'Non riesco a caricare i sentieri ora. Riprova tra poco.' : 'Senza rete non posso cercare sentieri nuovi.') + (saved.length ? ' Quelli che hai già aperto sono in «I miei sentieri».' : '') + '</div>';
     });
   }
-  var GROUP_TXT = { LWN: 'Sentiero locale', RWN: 'Itinerario regionale', NWN: 'Itinerario nazionale', IWN: 'Itinerario internazionale' };
-  var running = 0, waiting = [];
-  function queue(fn) { waiting.push(fn); pump(); }
-  function pump() {
-    while (running < 4 && waiting.length) {
-      running++; waiting.shift()().finally(function () { running--; pump(); });
-    }
+  function sameName(name, e) {
+    var n = String(name || '').toLowerCase();
+    return n.indexOf(String(e.from).toLowerCase()) >= 0 && n.indexOf(String(e.to).toLowerCase()) >= 0;
   }
 
-  // ---------------- route card ----------------
+  // ---------------- trail card ----------------
+  var routeDir = {}, shownRoute = null, cardRoute = null;
   function openRoute(id) {
     var body = $('routeBody');
     show('route');
     if (routes[id]) paintRoute(routes[id]);
     else body.innerHTML = '<div class="skeleton"></div><div class="dim small">Carico il sentiero, la salita e i punti utili…</div>';
-    if (String(id).charAt(0) === 'g') { if (!routes[id]) body.innerHTML = '<div class="empty">Questo giro non c\'è più.</div>'; return; }
+    if (String(id).charAt(0) === 'g') { if (!routes[id]) body.innerHTML = '<div class="empty">Questo percorso non c\'è più.</div>'; return; }
     if (!routes[id] || navigator.onLine) {
       fetchRoute(id).then(function (r) { if (current === 'route') paintRoute(r); })
         .catch(function () { if (!routes[id]) body.innerHTML = '<div class="empty">Non riesco a caricare questo sentiero' + (navigator.onLine ? '. Riprova tra poco.' : ': sei senza rete.') + '</div>'; });
     }
   }
-  function profileSVG(r, dir) {
+  function profileHTML(r, dir) {
     if (!r.prof || r.prof.length < 2) return '';
-    var W = 320, H = 56, len = r.len || r.prof[r.prof.length - 1][0];
-    if (dir < 0) r = { prof: r.prof.map(function (p) { return [len - p[0], p[1]]; }).reverse(), len: len };
+    var W = 320, H = 64, len = r.len || r.prof[r.prof.length - 1][0];
+    var prof = dir < 0 ? r.prof.map(function (p) { return [len - p[0], p[1]]; }).reverse() : r.prof;
     var min = Infinity, max = -Infinity;
-    r.prof.forEach(function (p) { min = Math.min(min, p[1]); max = Math.max(max, p[1]); });
+    prof.forEach(function (p) { min = Math.min(min, p[1]); max = Math.max(max, p[1]); });
     var span = Math.max(50, max - min);
-    var pts = r.prof.map(function (p) { return [(p[0] / len) * W, H - 4 - ((p[1] - min) / span) * (H - 10)]; });
-    var d = pts.map(function (p, i) { return (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1); }).join('');
-    return '<svg class="profile" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-label="Profilo altimetrico da ' + min + ' a ' + max + ' m"><path d="' + d + 'L' + W + ' ' + H + 'L0 ' + H + 'Z" fill="#1d231b"/><path d="' + d + '" fill="none" stroke="#959a8f" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>' +
-      '<div class="dim small">Quota da ' + min + ' a ' + max + ' m</div>';
+    var d = prof.map(function (p, i) { return (i ? 'L' : 'M') + ((p[0] / len) * W).toFixed(1) + ' ' + (H - 4 - ((p[1] - min) / span) * (H - 12)).toFixed(1); }).join('');
+    return '<div class="prof"><svg class="profile" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-label="Profilo altimetrico da ' + min + ' a ' + max + ' m">' +
+      '<path d="' + d + 'L' + W + ' ' + H + 'L0 ' + H + 'Z" fill="var(--card2)"/><path d="' + d + '" fill="none" stroke="var(--dim)" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>' +
+      '<span class="pmax">' + max + ' m</span><span class="pmin">' + min + ' m</span></div>' +
+      '<div class="axis"><span>0</span><span>' + esc(kmTxt(len / 2)) + '</span><span>' + esc(kmTxt(len)) + '</span></div>';
   }
-  var routeDir = {}; // chosen direction per route on the card
+  var STAR = '<svg class="star" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg>';
   function paintRoute(r) {
+    cardRoute = r;
     var dir = routeDir[r.id] || 1;
     var e = ends(r), prof = (r.prof || []).map(function (p) { return { along: p[0], ele: p[1] }; });
     var len = r.len || 0;
@@ -636,41 +694,35 @@
     var huts = (r.pois || []).filter(function (p) { return p.type === 'hut' || p.type === 'shelter'; }).length;
     var isOff = !!offline[r.id], inDraft = draft.indexOf(String(r.id)) >= 0;
 
-    // where am I compared to this trail?
     var where = '';
-    if (lastPos && r.line.length) {
+    if (lastPos && gpsOn && r.line.length) {
       var cum = r._cum || (r._cum = G.cumulative(r.line));
-      var s = G.snap(r.line, cum, lastPos);
-      var fromA = Math.abs(s.along - startA);
+      var s = G.snap(r.line, cum, lastPos), fromA = Math.abs(s.along - startA);
       if (s.off > 3000) where = 'Sei a ' + kmTxt(s.off) + ' da questo sentiero.';
-      else if (s.off > 60) where = 'Il sentiero è a ' + kmTxt(s.off) + ' da te, verso ' + bearingTxt(lastPos, G.pointAt(r.line, cum, s.along)) + (fromA > 100 ? '. Lo prendi a ' + kmTxt(fromA) + ' da ' + A + '.' : ', vicino a ' + A + '.');
+      else if (s.off > 60) where = 'Il sentiero è a ' + kmTxt(s.off) + ' da te, verso ' + bearingTxt(lastPos, G.pointAt(r.line, cum, s.along)) + '.';
       else where = fromA < 100 ? 'Sei all\'inizio, a ' + A + '.' : 'Sei già sul sentiero, a ' + kmTxt(fromA) + ' da ' + A + '.';
     }
-
+    var sub = r.isGiro ? (r.partsTxt || []).join(' → ') : sameName(r.name, e) ? '' : e.from + ' → ' + e.to;
     var html =
       '<div class="rcard" style="cursor:default">' +
-        '<div class="top">' + flagOf(r) + '<div class="grow"><div class="name">' + esc(r.name) + '</div>' +
-          (r.isGiro ? '<div class="sub">' + esc((r.partsTxt || []).join(' → ')) + '</div>' : '') + '</div>' +
-          diffHTML(r.diff) +
-          '<button class="iconbtn star' + (isFav(r.id) ? ' on' : '') + '" id="goFav" aria-label="Preferito" aria-pressed="' + isFav(r.id) + '"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg></button>' +
-        '</div>' +
-        profileSVG(r, dir) +
-        '<div class="facts"><span>' + esc(kmTxt(len)) + '</span>' + (c ? '<span>+' + c.up + ' m</span><span>−' + c.down + ' m</span>' : '') + '<span>' + esc(minTxt(mins)) + '</span></div>' +
+        '<div class="top">' + flagOf(r) + '<div class="grow"><div class="name">' + esc(r.name) + '</div>' + (sub ? '<div class="sub">' + esc(sub) + '</div>' : '') + '</div>' + diffHTML(r.diff) + '</div>' +
+        profileHTML(r, dir) +
+        '<div class="facts"><span>' + esc(kmTxt(len)) + '</span>' + (c && c.up ? '<span>+' + c.up + ' m</span>' : '') + (c && c.down ? '<span>−' + c.down + ' m</span>' : '') + '<span>' + esc(minTxt(mins)) + '</span></div>' +
         ((water || huts) ? '<div class="sub">' + [water ? water + (water > 1 ? ' fonti' : ' fonte') : '', huts ? huts + (huts > 1 ? ' rifugi o ripari' : ' rifugio o riparo') : ''].filter(Boolean).join(' · ') + ' lungo il percorso</div>' : '') +
         (r.desc ? '<div class="sub">' + esc(r.desc) + '</div>' : '') +
       '</div>' +
       '<div class="dirbox">' +
         '<div class="ends"><div><span class="dim small">Parti da</span><b>' + esc(A) + '</b></div>' +
-        '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="#f2c94c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+        '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="var(--accent-fg)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
         '<div><span class="dim small">Arrivi a</span><b>' + esc(B) + '</b></div></div>' +
-        (r.roundtrip ? '' : '<button class="btn ghost" id="goSwap">Al contrario: da ' + esc(B) + '</button>') +
-        (where ? '<div class="where">' + esc(where) + '</div>' : '') +
+        (r.roundtrip ? '' : '<button class="swap" id="goSwap">Al contrario, da ' + esc(B) + '</button>') +
+        (where ? '<div class="wherel">' + esc(where) + '</div>' : '') +
       '</div>' +
-      '<div class="stack">' +
-        '<button class="btn primary" id="goStart">Parti</button>' +
-        (r.isGiro ? '' : '<button class="btn" id="goGiro">' + (inDraft ? 'Nel tuo giro ✓ · vedi il giro' : 'Aggiungi a un giro') + '</button>') +
-        '<button class="btn ghost" id="goOff">' + (isOff ? 'Zona salvata offline ✓' : 'Salva la zona offline') + '</button>' +
-        '<button class="btn ghost" id="goMap">Vedi sulla mappa</button>' +
+      '<button class="btn primary big" id="goStart">Parti</button>' +
+      '<div class="tools">' +
+        '<button class="tool' + (isFav(r.id) ? ' on' : '') + '" id="goFav" aria-pressed="' + isFav(r.id) + '">' + STAR + '<span>' + (isFav(r.id) ? 'Preferito' : 'Preferiti') + '</span></button>' +
+        (r.isGiro ? '<span></span>' : '<button class="tool' + (inDraft ? ' on' : '') + '" id="goGiro"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 7h10a4 4 0 0 1 0 8H8M8 15l3-3M8 15l3 3"/></svg><span>' + (inDraft ? 'Nel percorso' : 'Unisci') + '</span></button>') +
+        '<button class="tool' + (isOff ? ' on' : '') + '" id="goOff"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg><span>' + (isOff ? 'Offline ✓' : 'Scarica') + '</span></button>' +
       '</div>' +
       '<div class="dim small">Dati © OpenStreetMap, sentieri via Waymarked Trails. Tempi stimati.</div>';
     $('routeBody').innerHTML = html;
@@ -678,14 +730,15 @@
     $('goStart').onclick = function () { startRoute(r, dir); };
     $('goFav').onclick = function () {
       var on = toggleFav(r.id); this.classList.toggle('on', on); this.setAttribute('aria-pressed', on);
+      this.querySelector('span').textContent = on ? 'Preferito' : 'Preferiti';
       toast(on ? 'Aggiunto ai preferiti.' : 'Tolto dai preferiti.');
     };
     if ($('goGiro')) $('goGiro').onclick = function () {
-      if (draft.indexOf(String(r.id)) < 0) { draft.push(String(r.id)); save('draft', draft); toast('Aggiunto al giro (' + draft.length + ').'); }
+      if (draft.indexOf(String(r.id)) < 0) { draft.push(String(r.id)); save('draft', draft); }
       openGiro();
     };
     $('goOff').onclick = function () { saveOffline(r, $('goOff')); };
-    $('goMap').onclick = function () { openMap(r); };
+    if (shownRoute !== r) showRouteOnMap(r, true);
   }
   function startRoute(r, dir) {
     active = { id: r.id, dir: dir }; save('active', active);
@@ -696,7 +749,7 @@
     if (!offline[r.id] && navigator.onLine) saveOffline(r, null);
   }
 
-  // ---------------- combined walks ("giro") ----------------
+  // ---------------- combined walks ----------------
   function buildGiro(ids) {
     var parts = ids.map(function (id) { return routes[id]; }).filter(function (r) { return r && r.line && r.line.length > 1; });
     if (!parts.length) return null;
@@ -711,10 +764,7 @@
     var DORDER = { T: 1, E: 2, EE: 3, EEA: 4 };
     parts.forEach(function (r, i) {
       var l = r.line.slice(), len = r.len || G.cumulative(l).pop();
-      if (i > 0) {
-        var end = line[line.length - 1];
-        flips[i] = G.dist(end, l[l.length - 1]) < G.dist(end, l[0]);
-      }
+      if (i > 0) { var end = line[line.length - 1]; flips[i] = G.dist(end, l[l.length - 1]) < G.dist(end, l[0]); }
       if (flips[i]) l.reverse();
       if (line.length) { var gap = G.dist(line[line.length - 1], l[0]); if (gap > 150) gaps++; offset += gap; }
       (r.prof || []).forEach(function (p) { prof.push([Math.round(offset + (flips[i] ? len - p[0] : p[0])), p[1]]); });
@@ -738,7 +788,6 @@
       partsTxt: partsTxt, gaps: gaps, used: Date.now()
     };
   }
-
   function openGiro() {
     var list = $('giroList'); list.innerHTML = '';
     var missing = draft.filter(function (id) { return !routes[id]; });
@@ -746,21 +795,21 @@
       var r = routes[id], row = document.createElement('div'); row.className = 'grow-row';
       row.innerHTML = (r ? flagOf(r) : flagHTML('?')) + '<div class="grow"><b>' + esc(r ? r.name : 'Sentiero ' + id) + '</b><span class="dim small">' + (r ? esc(kmTxt(r.len || 0)) : 'da scaricare') + '</span></div>' +
         '<button class="iconbtn" data-up aria-label="Sposta su"' + (i === 0 ? ' disabled' : '') + '><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 15l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>' +
-        '<button class="iconbtn" data-rm aria-label="Togli dal giro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>';
+        '<button class="iconbtn" data-rm aria-label="Togli"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>';
       row.querySelector('[data-up]').onclick = function () { if (i > 0) { draft.splice(i - 1, 0, draft.splice(i, 1)[0]); save('draft', draft); openGiro(); } };
       row.querySelector('[data-rm]').onclick = function () { draft.splice(i, 1); save('draft', draft); openGiro(); };
       list.appendChild(row);
     });
     var sum = $('giroSum'), go = $('giroGo');
     if (draft.length < 2) {
-      sum.innerHTML = '<div class="empty">' + (draft.length ? 'Aggiungi almeno un altro sentiero. ' : '') + 'Apri un sentiero (dalla mappa, dalla ricerca o da «Sentieri vicino a me») e tocca «Aggiungi a un giro». Mettili nell\'ordine in cui li percorri.</div>';
+      sum.innerHTML = '<div class="empty">' + (draft.length ? 'Aggiungi almeno un altro sentiero. ' : '') + 'Apri un sentiero e tocca «Unisci». Mettili nell\'ordine in cui li percorri.</div>';
       go.disabled = true;
     } else {
       var g = buildGiro(draft);
       if (!g) { sum.innerHTML = ''; go.disabled = true; }
       else {
         var c = G.climb((g.prof || []).map(function (p) { return { along: p[0], ele: p[1] }; }), 0, g.len);
-        sum.innerHTML = '<div class="facts"><span>' + esc(kmTxt(g.len)) + '</span>' + (c ? '<span>+' + c.up + ' m</span>' : '') + '<span>' + esc(minTxt(G.walkMinutes(g.len / 1000, c ? c.up : 0, c ? c.down : 0))) + '</span>' + (g.roundtrip ? '<span>ad anello</span>' : '') + '</div>' +
+        sum.innerHTML = '<div class="facts"><span>' + esc(kmTxt(g.len)) + '</span>' + (c && c.up ? '<span>+' + c.up + ' m</span>' : '') + '<span>' + esc(minTxt(G.walkMinutes(g.len / 1000, c ? c.up : 0, c ? c.down : 0))) + '</span>' + (g.roundtrip ? '<span>ad anello</span>' : '') + '</div>' +
           '<div class="dim small">' + esc(g.from) + ' → ' + esc(g.partsTxt.join(' → ')) + '</div>' +
           (g.gaps ? '<div class="warn">' + g.gaps + (g.gaps > 1 ? ' punti in cui i sentieri non si toccano' : ' punto in cui i sentieri non si toccano') + ': controlla l\'ordine o aggiungi il sentiero che li collega.</div>' : '');
         go.disabled = !!missing.length;
@@ -769,74 +818,23 @@
     }
     $('giroClear').onclick = function () {
       if (this.dataset.sure !== '1') { this.dataset.sure = '1'; this.textContent = 'Sicuro? Tocca di nuovo'; return; }
-      draft = []; save('draft', draft); this.dataset.sure = ''; this.textContent = 'Svuota il giro'; openGiro();
+      draft = []; save('draft', draft); this.dataset.sure = ''; this.textContent = 'Svuota'; openGiro();
     };
     if (current !== 'giro') show('giro');
     missing.forEach(function (id) { fetchRoute(id).then(function () { if (current === 'giro') openGiro(); }).catch(function () {}); });
   }
 
-  // ---------------- offline zones ----------------
-  var BASE_URL = 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png';
-  var DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-  var TRAIL_URL = 'https://tile.waymarkedtrails.org/hiking/{z}/{x}/{y}.png';
-  var TILE_LAYERS = [BASE_URL, TRAIL_URL];
-  function tilesFor(line) {
-    var b = bboxOf(line, 400), out = [];
-    for (var z = 12; z <= 15; z++) {
-      var x0 = lon2x(b[1], z), x1 = lon2x(b[3], z), y0 = lat2y(b[2], z), y1 = lat2y(b[0], z);
-      for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) {
-        // keep only tiles near the trail
-        var lon = (x + .5) / Math.pow(2, z) * 360 - 180;
-        var n = Math.PI - 2 * Math.PI * (y + .5) / Math.pow(2, z);
-        var lat = 180 / Math.PI * Math.atan(.5 * (Math.exp(n) - Math.exp(-n)));
-        var tileM = 40075016 * Math.cos(lat * Math.PI / 180) / Math.pow(2, z);
-        if (z >= 14 && nearLine(line, [lat, lon]) > tileM * 1.2) continue;
-        out.push([z, x, y]);
-      }
-    }
-    return out.slice(0, 500);
-  }
-  function nearLine(line, p) { var best = Infinity; for (var i = 0; i < line.length; i += 3) best = Math.min(best, G.dist(line[i], p)); return best; }
-  function lon2x(lon, z) { return Math.floor((lon + 180) / 360 * Math.pow(2, z)); }
-  function lat2y(lat, z) { var r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z)); }
-
-  function saveOffline(r, btn) {
-    if (!r.line.length) { toast('Questo sentiero non ha un tracciato da salvare.'); return; }
-    if (!navigator.onLine) { toast('Serve la rete per salvare la zona.'); return; }
-    var tiles = tilesFor(r.line), urls = [];
-    tiles.forEach(function (t) {
-      TILE_LAYERS.forEach(function (tpl) { urls.push(tpl.replace('{s}', 'abc'[(t[1] + t[2]) % 3]).replace('{z}', t[0]).replace('{x}', t[1]).replace('{y}', t[2])); });
-    });
-    var done = 0, failed = 0, i = 0;
-    if (btn) { btn.disabled = true; btn.textContent = 'Salvo la zona… 0%'; }
-    function next() {
-      if (i >= urls.length) return Promise.resolve();
-      var u = urls[i++];
-      return fetch(u, { mode: u.indexOf('elevation-tiles') >= 0 ? 'cors' : 'no-cors' }).then(function () { done++; }, function () { failed++; }).then(function () {
-        if (btn) btn.textContent = 'Salvo la zona… ' + Math.round((done + failed) / urls.length * 100) + '%';
-        return next();
-      });
-    }
-    Promise.all([next(), next(), next()]).then(function () {
-      offline[r.id] = { tiles: done, at: Date.now(), name: (r.ref ? r.ref + ' · ' : '') + r.name };
-      save('offline', offline);
-      if (btn) { btn.disabled = false; btn.textContent = 'Zona salvata offline ✓'; }
-      else toast('Zona del sentiero salvata: funziona anche senza rete.');
-      renderStatus();
-    });
-  }
-
-  // ---------------- history / offline list ----------------
+  // ---------------- my trails ----------------
   var mineTab = null;
   function openMine(tab) {
     mineTab = tab || mineTab || (favs.length ? 'fav' : 'rec');
     document.querySelectorAll('#mineSeg button').forEach(function (b) { b.classList.toggle('on', b.dataset.tab === mineTab); });
     var ids = mineTab === 'fav' ? favs.slice() : Object.keys(mineTab === 'off' ? offline : routes);
     if (mineTab !== 'fav') ids = ids.filter(function (id) { return routes[id]; }).sort(function (x, y) { return (routes[y].used || 0) - (routes[x].used || 0); });
-    var list = $('histList'); list.innerHTML = '';
+    var list = $('mineList'); list.innerHTML = '';
     if (!ids.length) list.innerHTML = '<div class="empty">' + ({
       fav: 'Nessun preferito. Apri un sentiero e tocca la stella.',
-      rec: 'Ancora nessun sentiero. Aprine uno dalla mappa, dalla ricerca o da «Sentieri vicino a me».',
+      rec: 'Ancora nessun sentiero. Aprine uno dalla mappa o da «Sentieri qui intorno».',
       off: 'Nessuna zona salvata. Quando parti su un sentiero con la rete, la sua zona si salva da sola.'
     })[mineTab] + '</div>';
     ids.forEach(function (id) {
@@ -862,14 +860,13 @@
       };
       list.appendChild(row);
     });
-    $('mineGiro').textContent = draft.length ? 'Il tuo giro (' + draft.length + (draft.length === 1 ? ' sentiero)' : ' sentieri)') : 'Combina sentieri in un giro';
-    if (current !== 'history') show('history');
+    $('mineGiro').textContent = draft.length ? 'Percorso unito (' + draft.length + (draft.length === 1 ? ' sentiero)' : ' sentieri)') : 'Unisci più sentieri';
+    if (current !== 'mine') show('mine');
   }
   $('mineSeg').addEventListener('click', function (e) { var b = e.target.closest('button'); if (b) openMine(b.dataset.tab); });
   $('mineGiro').onclick = function () { openGiro(); };
 
   // ---------------- zone info ----------------
-  // Elevation and relief around a point, read from an open elevation tile.
   function demInfo(ll) {
     return new Promise(function (res, rej) {
       var z = 12, n = Math.pow(2, z), r = ll[0] * Math.PI / 180;
@@ -883,7 +880,7 @@
           var ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0);
           var d = ctx.getImageData(0, 0, 256, 256).data;
           var at = function (i, j) { var q = (j * 256 + i) * 4; return d[q] * 256 + d[q + 1] + d[q + 2] / 256 - 32768; };
-          var w = 80, min = Infinity, max = -Infinity; // about 2.5 km each side
+          var w = 80, min = Infinity, max = -Infinity;
           for (var j = Math.max(0, py - w); j <= Math.min(255, py + w); j += 2)
             for (var i = Math.max(0, px - w); i <= Math.min(255, px + w); i += 2) { var v = at(i, j); if (v < min) min = v; if (v > max) max = v; }
           res({ ele: Math.round(at(px, py)), min: Math.round(min), max: Math.round(max) });
@@ -910,34 +907,30 @@
     });
   }
   function cap(s) { s = String(s || ''); return s.charAt(0).toUpperCase() + s.slice(1); }
-
   function openZone(ll, label) {
     var body = $('zoneBody');
     body.innerHTML =
-      '<div><h1 class="big" id="zName">' + esc(label || 'Questa zona') + '</h1><div id="zSub" class="dim"></div></div>' +
+      '<div><h3 class="zname" id="zName">' + esc(label || 'Questa zona') + '</h3><div id="zSub" class="dim"></div></div>' +
       '<div id="zFacts" class="chips"><span class="chip">Cerco le informazioni…</span></div>' +
-      '<div class="stack"><button class="btn primary" id="zTrails">Sentieri qui intorno</button><button class="btn ghost" id="zMap">Vedi sulla mappa</button></div>' +
+      '<button class="btn primary" id="zTrails">Sentieri qui intorno</button>' +
       '<section id="zWiki" class="stack"></section><section id="zNature" class="stack"></section>' +
-      '<div class="dim small">Fonti: OpenStreetMap, Wikipedia, iNaturalist, Terrain Tiles.</div>';
+      '<div class="dim small">Fonti: OpenStreetMap, Wikipedia, iNaturalist, Terrain Tiles. Il tipo di paesaggio è una stima dalla quota.</div>';
     show('zone');
+    flyTo(ll, 13); markTap(ll);
     var name = label || '';
-    $('zTrails').onclick = function () { openPrepare(ll, name || 'questo punto'); };
-    $('zMap').onclick = function () { openMap(null, ll); };
+    $('zTrails').onclick = function () { openNear(ll, name || 'questo punto'); };
     var alive = function () { return current === 'zone' && $('zFacts'); };
     var facts = [];
-    function paintFacts() { if (alive()) $('zFacts').innerHTML = facts.length ? facts.map(function (f) { return '<span class="chip' + (f.ok ? ' ok' : '') + '">' + esc(f.t) + '</span>'; }).join('') : ''; }
-
+    function paintFacts() { if (alive()) $('zFacts').innerHTML = facts.map(function (f) { return '<span class="chip' + (f.ok ? ' ok' : '') + '">' + esc(f.t) + '</span>'; }).join(''); }
     reverse(ll).then(function (p) {
       if (!alive()) return;
       if (!label && p.name) { name = p.name; $('zName').textContent = p.name; }
       $('zSub').textContent = p.sub;
     }).catch(function () {});
-
     demInfo(ll).then(function (d) {
-      facts.unshift({ t: landscape(d) }, { t: 'Quota ' + d.ele + ' m' }, { t: 'Dintorni da ' + d.min + ' a ' + d.max + ' m' });
+      facts.unshift({ t: landscape(d) + ' (stima)' }, { t: 'Quota ' + d.ele + ' m' }, { t: 'Intorno da ' + d.min + ' a ' + d.max + ' m' });
       paintFacts();
     }).catch(function () { paintFacts(); });
-
     getJSON(OVERPASS + '?data=' + encodeURIComponent('[out:json][timeout:15];is_in(' + ll[0].toFixed(5) + ',' + ll[1].toFixed(5) + ')->.a;area.a["boundary"~"^(national_park|protected_area)$"]["name"];out tags;'))
       .then(function (res) {
         var seen = {};
@@ -945,7 +938,6 @@
           .sort(function (x, y) { return x.length - y.length; }).slice(0, 2).forEach(function (n) { facts.push({ t: n, ok: true }); });
         paintFacts();
       }).catch(function () {});
-
     getJSON('https://it.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=geosearch&ggscoord=' + ll[0].toFixed(5) + '%7C' + ll[1].toFixed(5) +
       '&ggsradius=10000&ggslimit=8&prop=extracts%7Ccoordinates&exintro=1&explaintext=1&exsentences=2&exlimit=8&colimit=8')
       .then(function (res) {
@@ -964,7 +956,6 @@
           box.appendChild(el);
         });
       }).catch(function () {});
-
     var INAT = 'https://api.inaturalist.org/v1/observations/species_counts?verifiable=true&locale=it&radius=5&per_page=6&lat=' + ll[0].toFixed(4) + '&lng=' + ll[1].toFixed(4);
     var groups = [['Piante', '&iconic_taxa=Plantae'], ['Animali', '&iconic_taxa=Mammalia,Aves,Amphibia,Reptilia'], ['Funghi', '&iconic_taxa=Fungi']];
     Promise.all(groups.map(function (g) { return getJSON(INAT + g[1]).then(function (r) { return r.results || []; }).catch(function () { return []; }); }))
@@ -988,110 +979,252 @@
       });
   }
 
-  // ---------------- map (topographic + trails) ----------------
-  var map = null, mapReady = false, meMarker = null, routeLayer = null;
-  function openMap(focusRoute, center) {
-    $('mapLayer').hidden = false;
-    stopGps();
-    if (!mapReady) {
-      var c = lastPos || DEFAULT_CENTER;
-      map = L.map('map', { zoomControl: false, attributionControl: true, center: c, zoom: 14, maxZoom: 17 });
-      L.tileLayer(BASE_URL, {
-        subdomains: 'abc', maxZoom: 17, maxNativeZoom: 17,
-        attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA)'
-      }).addTo(map);
-      L.tileLayer(TRAIL_URL, {
-        maxZoom: 17, opacity: .8, attribution: '<a href="https://hiking.waymarkedtrails.org">Waymarked Trails</a>'
-      }).addTo(map);
-      map.on('click', onMapTap);
-      mapReady = true;
-    }
-    setTimeout(function () { map.invalidateSize(); }, 50);
-    if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
-    var r = focusRoute || activeRoute();
-    if (r && r.line.length) {
-      routeLayer = L.layerGroup([
-        L.polyline(r.line, { color: '#fff', weight: 10, opacity: .9, interactive: false }),
-        L.polyline(r.line, { color: '#6a1fc2', weight: 5, opacity: 1, interactive: false })
-      ]).addTo(map);
-      if (focusRoute || !lastPos) map.fitBounds(L.latLngBounds(r.line), { padding: [40, 40] });
-    }
-    guideRoute = r && r.line.length ? r : null;
-    updateMapMe();
-    if (guideLine && !focusRoute && !center) map.fitBounds(L.latLngBounds(guideLine.getLatLngs()).pad(0.4), { maxZoom: 16 });
-    if (center) { map.setView(center, 14); markTap(center); }
-    else if (lastPos && !focusRoute && !r) map.setView(lastPos, 15);
-  }
-  var tapMarker = null;
-  function markTap(ll) {
-    if (!tapMarker) tapMarker = L.circleMarker(ll, { radius: 7, color: '#fff', weight: 3, fillColor: '#111', fillOpacity: 1, interactive: false }).addTo(map);
-    else tapMarker.setLatLng(ll);
-  }
-  function updateMapMe() {
-    if (!mapReady) return;
-    if (!lastPos) { if (guideLine) { map.removeLayer(guideLine); guideLine = null; } return; }
-    if (!meMarker) meMarker = L.marker(lastPos, { icon: L.divIcon({ className: '', html: '<div class="me"></div>', iconSize: [16, 16] }), interactive: false }).addTo(map);
-    else meMarker.setLatLng(lastPos);
-    // straight dashed line to the nearest point of the trail, when you are off it
-    if (guideLine) { map.removeLayer(guideLine); guideLine = null; }
-    if (guideRoute) {
-      var cum = guideRoute._cum || (guideRoute._cum = G.cumulative(guideRoute.line));
-      var s = G.snap(guideRoute.line, cum, lastPos);
-      if (s.off > 60 && s.off < 30000) {
-        guideLine = L.polyline([lastPos, G.pointAt(guideRoute.line, cum, s.along)], { color: '#1a6fe8', weight: 4, dashArray: '2 10', lineCap: 'round', interactive: false }).addTo(map);
-        $('mapHint').textContent = 'Il sentiero è a ' + kmTxt(s.off) + ' in linea d\'aria';
-      } else $('mapHint').textContent = 'Tocca la mappa';
-    }
-  }
-  var guideLine = null, guideRoute = null;
-  $('mapClose').onclick = function () {
-    $('mapLayer').hidden = true; $('mapSheet').hidden = true;
-    if (current === 'walk') startGps();
-  };
-  $('mapLocate').onclick = function () {
-    fix(function (p) { if (p) map.setView(p, Math.max(map.getZoom(), 15)); else toast(gpsDenied ? 'Posizione negata dal telefono: vedi il menu.' : 'Posizione non disponibile ora.'); }, true);
-  };
+  // ---------------- tap on the map ----------------
   var tapSeq = 0;
-  function onMapTap(e) {
-    var ll = [e.latlng.lat, e.latlng.lng], sh = $('mapSheet'), seq = ++tapSeq, zname = '';
+  function onMapTap(ev) {
+    closeLayers(); closeSearch();
+    var ll = [ev.lngLat.lat, ev.lngLat.lng], seq = ++tapSeq, zname = '';
     markTap(ll);
-    sh.innerHTML = '';
+    var body = $('hereBody'); body.innerHTML = '';
     var zc = document.createElement('button'); zc.className = 'rcard zonecard';
     zc.innerHTML = '<div class="top"><svg viewBox="0 0 24 24" width="22" height="22" class="ic yellow" aria-hidden="true"><path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>' +
       '<div class="grow"><div class="name" data-zn>Questo punto</div><div class="sub" data-zs>Cerco quota e paesaggio…</div></div>' +
-      '<span class="dim small">Scopri</span></div>';
-    zc.onclick = function () { fromMap(function () { openZone(ll, zname); }); };
-    sh.appendChild(zc); sh.hidden = false;
+      '<span class="dim small">Scopri ›</span></div>';
+    zc.onclick = function () { openZone(ll, zname); };
+    body.appendChild(zc);
+    if (current !== 'here') show('here'); else refitLow();
     demInfo(ll).then(function (d) { if (seq === tapSeq) zc.querySelector('[data-zs]').textContent = landscape(d) + ' · ' + d.ele + ' m'; })
       .catch(function () { if (seq === tapSeq) zc.querySelector('[data-zs]').textContent = 'Tocca per scoprire la zona'; });
     reverse(ll).then(function (p) {
       if (seq !== tapSeq || !p.name) return;
       zname = p.name; zc.querySelector('[data-zn]').textContent = p.name + (p.sub ? ' · ' + p.sub.split(' · ')[0] : '');
     }).catch(function () {});
-    if (map.getZoom() < 12) return;
-    var p = proj(ll), rr = 14 * 40075016.686 / (256 * Math.pow(2, map.getZoom()));
+    if (map.getZoom() < 11) { var h = document.createElement('div'); h.className = 'dim small'; h.textContent = 'Avvicina la mappa per vedere i sentieri che passano nel punto toccato.'; body.appendChild(h); refitLow(); return; }
+    var p = proj(ll), rr = 16 * 40075016.686 / (512 * Math.pow(2, map.getZoom()));
     getJSON(API + '/list/by_area?limit=20&bbox=' + [p[0] - rr, p[1] - rr, p[0] + rr, p[1] + rr].map(function (v) { return v.toFixed(1); }).join(','))
       .then(function (res) {
         if (seq !== tapSeq) return;
         var list = (res.results || []).sort(function (a, b) { return (ORDER[a.group] || 0) - (ORDER[b.group] || 0); });
+        if (!list.length) { var h = document.createElement('div'); h.className = 'dim small'; h.textContent = 'Nessun sentiero segnato in questo punto.'; body.appendChild(h); }
         list.slice(0, 6).forEach(function (it) {
           var b = routeRow(it);
-          b.onclick = function () { fromMap(function () { openRoute(it.id); }); };
           var st = document.createElement('button'); st.className = 'iconbtn star' + (isFav(it.id) ? ' on' : ''); st.setAttribute('aria-label', 'Preferito');
           st.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg>';
-          st.onclick = function (ev) { ev.stopPropagation(); var on = toggleFav(it.id); st.classList.toggle('on', on); toast(on ? 'Aggiunto ai preferiti.' : 'Tolto dai preferiti.'); };
+          st.onclick = function (e) { e.stopPropagation(); var on = toggleFav(it.id); st.classList.toggle('on', on); toast(on ? 'Aggiunto ai preferiti.' : 'Tolto dai preferiti.'); };
           b.querySelector('.top').appendChild(st);
-          sh.appendChild(b);
+          body.appendChild(b);
         });
-      }).catch(function () {});
+        refitLow();
+      }).catch(function () { if (seq === tapSeq && !navigator.onLine) { var h = document.createElement('div'); h.className = 'dim small'; h.textContent = 'Senza rete non posso leggere i sentieri dalla mappa.'; body.appendChild(h); refitLow(); } });
   }
-  var ORDER = { LWN: 0, RWN: 1, NWN: 2, IWN: 3 };
+
+  // ---------------- the map ----------------
+  var map = null, mapReady = false, demSource = null, meMarker = null, tapMarker = null;
+  var overlays = { route: EMPTY, guide: EMPTY }, guideRoute = null;
+  function styleKind() { return mapKind === 'sat' ? 'sat' : sun ? 'light' : 'dark'; }
+  function buildStyle() {
+    return MapStyle.build({
+      kind: styleKind(), terrain: view3d, overlays: overlays,
+      dem: demSource.sharedDemProtocolUrl,
+      contours: demSource.contourProtocolUrl({ thresholds: { 10: [200, 1000], 11: [100, 500], 12: [50, 250], 13: [20, 100], 14: [10, 50] }, contourLayer: 'contours', elevationKey: 'ele', levelKey: 'level', overzoom: 1 })
+    });
+  }
+  function initMap() {
+    if (mapReady) return;
+    mapReady = true;
+    try {
+      demSource = new mlcontour.DemSource({ url: DEM_URL, encoding: 'terrarium', maxzoom: 12, worker: true });
+      demSource.setupMaplibre(maplibregl);
+      var c = lastPos || DEFAULT_CENTER;
+      map = new maplibregl.Map({
+        container: 'map', style: buildStyle(), center: [c[1], c[0]], zoom: 13, maxZoom: 17.5, minZoom: 4,
+        attributionControl: false, maxPitch: 70, dragRotate: view3d, fadeDuration: 0
+      });
+      map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
+      map.once('load', function () { var at = document.querySelector('.maplibregl-ctrl-attrib'); if (at) at.classList.remove('maplibregl-compact-show'); });
+      if (!view3d) map.touchZoomRotate.disableRotation();
+      if (view3d) map.setPitch(55);
+      map.on('click', onMapTap);
+      map.on('dragstart', function () { if (PANES[current] && sheetState !== 'low') setSheet('low'); closeSearch(); });
+      map.on('error', function () {});
+      updateMapMe();
+    } catch (e) {
+      map = null;
+      $('map').innerHTML = '<div class="mapfail">La mappa non si è caricata su questo telefono. Prova ad aggiornare iOS o ad aprire la pagina in Safari.</div>';
+    }
+  }
+  function mapCenter() {
+    if (map) { var m = map.getCenter(); return [m.lat, m.lng]; }
+    return lastPos || DEFAULT_CENTER;
+  }
+  function pad() {
+    var h = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sheet-h')) || 260;
+    return { top: topLimit() + 16, bottom: Math.min(h, window.innerHeight * 0.6) + 24, left: 30, right: 70 };
+  }
+  function lineFC(lines) {
+    return { type: 'FeatureCollection', features: lines.filter(function (l) { return l && l.length > 1; }).map(function (l) {
+      return { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: l.map(function (p) { return [p[1], p[0]]; }) } };
+    }) };
+  }
+  function setOverlay(name, fc) {
+    overlays[name] = fc;
+    if (!map) return;
+    try { var s = map.getSource(name); if (s) s.setData(fc); } catch (e) {}
+  }
+  function fitLine(line) {
+    if (!map || !line || line.length < 2) return;
+    var b = bboxOf(line, 0);
+    map.fitBounds([[b[1], b[0]], [b[3], b[2]]], { padding: pad(), maxZoom: 15.5, duration: 600 });
+  }
+  function flyTo(ll, z) { if (map) map.easeTo({ center: [ll[1], ll[0]], zoom: Math.max(map.getZoom(), z || 13), padding: pad(), duration: 600 }); }
+  function showRouteOnMap(r, fit) {
+    shownRoute = r || null;
+    guideRoute = r && r.line && r.line.length ? r : null;
+    setOverlay('route', guideRoute ? lineFC([r.line]) : EMPTY);
+    updateGuide();
+    if (fit && guideRoute) fitLine(r.line);
+  }
+  function markTap(ll) {
+    if (!map) return;
+    if (!ll) { if (tapMarker) { tapMarker.remove(); tapMarker = null; } return; }
+    if (!tapMarker) { var el = document.createElement('div'); el.className = 'tapdot'; tapMarker = new maplibregl.Marker({ element: el }); }
+    tapMarker.setLngLat([ll[1], ll[0]]).addTo(map);
+  }
+  function updateMapMe() {
+    if (!map) return;
+    if (!lastPos) { if (meMarker) { meMarker.remove(); meMarker = null; } updateGuide(); return; }
+    if (!meMarker) { var el = document.createElement('div'); el.className = 'me'; meMarker = new maplibregl.Marker({ element: el }); }
+    meMarker.setLngLat([lastPos[1], lastPos[0]]).addTo(map);
+    updateGuide();
+  }
+  // straight dashed line to the nearest point of the trail, when you are off it
+  var guideEnd = null;
+  function updateGuide() {
+    var hint = $('mapHint');
+    guideEnd = null;
+    if (!guideRoute || !lastPos || !gpsOn) { setOverlay('guide', EMPTY); hint.hidden = true; return; }
+    var cum = guideRoute._cum || (guideRoute._cum = G.cumulative(guideRoute.line));
+    var s = G.snap(guideRoute.line, cum, lastPos);
+    if (s.off > 60 && s.off < 30000) {
+      guideEnd = G.pointAt(guideRoute.line, cum, s.along);
+      setOverlay('guide', lineFC([[lastPos, guideEnd]]));
+      hint.textContent = 'Il sentiero è a ' + kmTxt(s.off) + ' in linea d\'aria';
+      hint.hidden = !PANES[current];
+    } else { setOverlay('guide', EMPTY); hint.hidden = true; }
+  }
+  function fitGuideOrMe() {
+    if (!map || !lastPos) return;
+    if (guideEnd) fitLine([lastPos, guideEnd]); else flyTo(lastPos, 15);
+  }
+  $('mapLocate').onclick = function () {
+    closeLayers();
+    fix(function (p) { if (p) flyTo(p, 15); else toast(gpsDenied ? 'Posizione negata dal telefono: vedi il pannello.' : 'Posizione non disponibile ora.'); }, true);
+  };
+
+  // ---------------- map type, sun mode, 3D ----------------
+  function closeLayers() { $('layers').hidden = true; $('btnLayers').setAttribute('aria-expanded', 'false'); }
+  function renderLayers() {
+    document.querySelectorAll('#mapKindSeg button').forEach(function (b) { b.classList.toggle('on', b.dataset.kind === mapKind); });
+    [['sunSwitch', sun], ['d3Switch', view3d]].forEach(function (x) { var s = $(x[0]); s.classList.toggle('on', x[1]); s.setAttribute('aria-checked', x[1] ? 'true' : 'false'); });
+  }
+  $('btnLayers').onclick = function (e) {
+    e.stopPropagation();
+    var open = $('layers').hidden;
+    closeSearch();
+    $('layers').hidden = !open; this.setAttribute('aria-expanded', open ? 'true' : 'false');
+    renderLayers();
+  };
+  $('mapKindSeg').addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (!b || b.dataset.kind === mapKind) return;
+    mapKind = b.dataset.kind; save('mapKind', mapKind); renderLayers(); applyStyle();
+  });
+  $('sunSwitch').onclick = function () { setSun(!sun); };
+  $('d3Switch').onclick = function () {
+    view3d = !view3d; save('d3', view3d); renderLayers();
+    if (!map) return;
+    applyStyle();
+    if (view3d) { map.dragRotate.enable(); map.touchZoomRotate.enableRotation(); map.easeTo({ pitch: 58, duration: 800 }); toast('Vista 3D: ruota e inclina con due dita.'); }
+    else { map.easeTo({ pitch: 0, bearing: 0, duration: 600 }); map.dragRotate.disable(); map.touchZoomRotate.disableRotation(); }
+  };
+  function setSun(on) {
+    sun = !!on; save('sun', sun);
+    if (sun) document.documentElement.setAttribute('data-sun', ''); else document.documentElement.removeAttribute('data-sun');
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', sun ? '#ffffff' : '#0d0f0c');
+    renderLayers();
+    if (mapKind !== 'sat') applyStyle();
+    if (current === 'walk') renderWalk();
+    toast(sun ? 'Modalità sole attiva.' : 'Modalità notte.');
+  }
+  function applyStyle() { if (map) map.setStyle(buildStyle(), { diff: false }); }
+  document.addEventListener('click', function (e) {
+    if (!$('layers').hidden && !e.target.closest('#layers') && !e.target.closest('#btnLayers')) closeLayers();
+  });
+
+  // ---------------- offline zones ----------------
+  var TRAIL_URL = MapStyle.TRAILS;
+  function tilesFor(line, zmin, zmax) {
+    var b = bboxOf(line, 500), out = [];
+    for (var z = zmin; z <= zmax; z++) {
+      var x0 = lon2x(b[1], z), x1 = lon2x(b[3], z), y0 = lat2y(b[2], z), y1 = lat2y(b[0], z);
+      for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) {
+        var lon = (x + .5) / Math.pow(2, z) * 360 - 180;
+        var n = Math.PI - 2 * Math.PI * (y + .5) / Math.pow(2, z);
+        var lat = 180 / Math.PI * Math.atan(.5 * (Math.exp(n) - Math.exp(-n)));
+        var tileM = 40075016 * Math.cos(lat * Math.PI / 180) / Math.pow(2, z);
+        if (z >= 13 && nearLine(line, [lat, lon]) > tileM * 1.2) continue;
+        out.push([z, x, y]);
+      }
+    }
+    return out;
+  }
+  function nearLine(line, p) { var best = Infinity; for (var i = 0; i < line.length; i += 3) best = Math.min(best, G.dist(line[i], p)); return best; }
+  function lon2x(lon, z) { return Math.floor((lon + 180) / 360 * Math.pow(2, z)); }
+  function lat2y(lat, z) { var r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z)); }
+  function fill(tpl, t) { return tpl.replace('{z}', t[0]).replace('{x}', t[1]).replace('{y}', t[2]); }
+  function vectorTemplate() {
+    try { var s = map && map.getSource('omt'); if (s && s.tiles && s.tiles[0]) return Promise.resolve(s.tiles[0]); } catch (e) {}
+    return getJSON(MapStyle.OMT).then(function (j) { return j.tiles && j.tiles[0]; }).catch(function () { return null; });
+  }
+  function saveOffline(r, btn) {
+    if (!r.line.length) { toast('Questo sentiero non ha un tracciato da salvare.'); return; }
+    if (!navigator.onLine) { toast('Serve la rete per salvare la zona.'); return; }
+    var label = btn && btn.querySelector('span');
+    if (btn) { btn.disabled = true; label.textContent = 'Salvo… 0%'; }
+    vectorTemplate().then(function (vt) {
+      var urls = [];
+      if (vt) tilesFor(r.line, 10, 14).forEach(function (t) { urls.push(fill(vt, t)); });
+      tilesFor(r.line, 10, 12).forEach(function (t) { urls.push(fill(DEM_URL, t)); });
+      tilesFor(r.line, 12, 16).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
+      if (mapKind === 'sat') tilesFor(r.line, 12, 16).forEach(function (t) { urls.push(MapStyle.SAT.replace('{z}', t[0]).replace('{y}', t[2]).replace('{x}', t[1])); });
+      ['Noto Sans Regular', 'Noto Sans Bold'].forEach(function (f) { urls.push(MapStyle.GLYPHS.replace('{fontstack}', encodeURIComponent(f)).replace('{range}', '0-255')); });
+      urls = urls.slice(0, 1500);
+      var done = 0, failed = 0, i = 0;
+      function next() {
+        if (i >= urls.length) return Promise.resolve();
+        var u = urls[i++];
+        var cors = u.indexOf('waymarkedtrails') < 0 && u.indexOf('arcgisonline') < 0;
+        return fetch(u, { mode: cors ? 'cors' : 'no-cors' }).then(function () { done++; }, function () { failed++; }).then(function () {
+          if (label) label.textContent = 'Salvo… ' + Math.round((done + failed) / urls.length * 100) + '%';
+          return next();
+        });
+      }
+      return Promise.all([next(), next(), next(), next()]).then(function () {
+        offline[r.id] = { tiles: done, at: Date.now(), name: (r.ref ? r.ref + ' · ' : '') + r.name };
+        save('offline', offline);
+        if (btn) { btn.disabled = false; btn.classList.add('on'); label.textContent = 'Offline ✓'; }
+        else toast('Zona del sentiero salvata: funziona anche senza rete.');
+        if (current === 'walk') renderNet();
+      });
+    });
+  }
 
   // ---------------- start ----------------
+  renderLayers();
+  if (sun) document.querySelector('meta[name="theme-color"]').setAttribute('content', '#ffffff');
+  if (gpsOn) { startGps(); fix(); }
   if (active && routes[active.id]) show('walk'); else show('home');
-  try { localStorage.removeItem('s.askGps'); } catch (e) {}
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(function () {}); });
   }
-  window.__sentieri = { fetchRoute: fetchRoute, routes: routes, computeWalk: computeWalk };
+  window.__sentieri = { fetchRoute: fetchRoute, routes: routes, computeWalk: computeWalk, map: function () { return map; } };
 })();

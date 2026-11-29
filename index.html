@@ -2,7 +2,7 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>Sentieri</title>
 <meta name="theme-color" content="#0d0f0c">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -15,17 +15,122 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=Barlow:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="vendor/leaflet.css">
-<link rel="stylesheet" href="app.css?v=7">
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<link rel="stylesheet" href="app.css?v=8">
+<script>try { if (JSON.parse(localStorage.getItem('s.sun'))) document.documentElement.setAttribute('data-sun', ''); } catch (e) {}</script>
 </head>
 <body>
 
-<!-- ============ IN CAMMINO ============ -->
-<main id="scr-walk" class="screen" hidden>
+<!-- ============ MAPPA (sempre sotto) ============ -->
+<div id="map" aria-label="Mappa"></div>
+
+<header class="topbar">
+  <form id="searchForm" class="search" role="search">
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <label for="q" class="sr">Cerca</label>
+    <input id="q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Cerca un sentiero o un posto">
+  </form>
+  <button id="btnLayers" class="iconbtn solid" aria-label="Tipo di mappa" aria-expanded="false">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+  </button>
+</header>
+<div id="searchRes" class="searchres" hidden></div>
+<div id="mapHint" class="maphint" hidden></div>
+
+<div id="layers" class="layers" hidden>
+  <div class="seg two" id="mapKindSeg">
+    <button data-kind="map">Mappa</button><button data-kind="sat">Satellite</button>
+  </div>
+  <div class="gpsrow">
+    <div class="grow"><b>Modalità sole</b><div class="dim small">Chiara e ad alto contrasto</div></div>
+    <button id="sunSwitch" class="switch" role="switch" aria-checked="false" aria-label="Modalità sole"><span></span></button>
+  </div>
+  <div class="gpsrow">
+    <div class="grow"><b>Vista 3D</b><div class="dim small">Montagne in rilievo · usa più batteria</div></div>
+    <button id="d3Switch" class="switch" role="switch" aria-checked="false" aria-label="Vista 3D"><span></span></button>
+  </div>
+</div>
+
+<div class="mapctl">
+  <button id="mapLocate" class="iconbtn solid" aria-label="La mia posizione"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+</div>
+
+<!-- ============ PANNELLO DAL BASSO ============ -->
+<section id="sheet" class="sheet" aria-label="Pannello">
+  <div id="grab" class="grab" role="button" tabindex="0" aria-label="Allarga o riduci il pannello"><span></span></div>
+  <div id="sheetBody" class="sheetbody">
+
+    <div id="pane-home" class="pane" hidden>
+      <button id="resume" class="resume" hidden>
+        <span id="resFlag"></span>
+        <span class="grow"><span class="dim small">In cammino</span><b id="resName"></b></span>
+        <span class="go">Riprendi</span>
+      </button>
+      <div class="duo">
+        <button class="btn primary" id="homeNear">Sentieri qui intorno</button>
+        <button class="btn" id="homeMine">I miei sentieri</button>
+      </div>
+      <div class="gpsbox">
+        <div class="gpsrow">
+          <div class="grow"><b>Posizione GPS</b><div id="gpsState" class="dim small">Spenta</div></div>
+          <button id="gpsSwitch" class="switch" role="switch" aria-checked="false" aria-label="Posizione GPS"><span></span></button>
+        </div>
+        <div id="gpsHelp" class="where" hidden></div>
+        <div id="gpsFreq" hidden>
+          <div class="rowtext"><span class="dim small">Aggiorna ogni</span><span class="dim small">più raro = più batteria</span></div>
+          <div class="seg" id="gpsSeg"><button data-gps="5">5 s</button><button data-gps="30">30 s</button><button data-gps="120">2 min</button></div>
+        </div>
+      </div>
+      <button id="rowStop" class="btn ghost" hidden>Termina il cammino</button>
+    </div>
+
+    <div id="pane-here" class="pane" hidden>
+      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><h2>Questo punto</h2></div>
+      <div id="hereBody" class="stack"></div>
+    </div>
+
+    <div id="pane-near" class="pane" hidden>
+      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div><h2>Sentieri qui intorno</h2><div id="nearWhere" class="dim small"></div></div></div>
+      <div id="nearList" class="stack"></div>
+    </div>
+
+    <div id="pane-route" class="pane" hidden>
+      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><h2>Sentiero</h2></div>
+      <div id="routeBody" class="stack"></div>
+    </div>
+
+    <div id="pane-zone" class="pane" hidden>
+      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><h2>La zona</h2></div>
+      <div id="zoneBody" class="stack"></div>
+    </div>
+
+    <div id="pane-mine" class="pane" hidden>
+      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><h2>I miei sentieri</h2></div>
+      <div class="seg" id="mineSeg"><button data-tab="fav">Preferiti</button><button data-tab="rec">Recenti</button><button data-tab="off">Offline</button></div>
+      <div id="mineList" class="stack"></div>
+      <button id="mineGiro" class="btn ghost">Unisci più sentieri</button>
+    </div>
+
+    <div id="pane-giro" class="pane" hidden>
+      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div><h2>Unisci sentieri</h2><div class="dim small">Nell'ordine in cui li percorri</div></div></div>
+      <div id="giroList" class="stack"></div>
+      <div id="giroSum" class="stack"></div>
+      <div class="stack">
+        <button id="giroGo" class="btn primary">Vedi il percorso e parti</button>
+        <button class="btn ghost" data-go="near">Aggiungi un sentiero</button>
+        <button id="giroClear" class="btn ghost">Svuota</button>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<!-- ============ IN CAMMINO (schermo intero) ============ -->
+<main id="scr-walk" class="screen full" hidden>
   <div class="status">
-    <button id="walkBack" class="iconbtn" aria-label="Indietro, alla scheda del sentiero"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <span id="offChip" class="chip"><span class="dot"></span><span id="offTxt">Online</span></span>
-    <button id="gpsTxt" class="gpschip"></button>
+    <button class="iconbtn" data-back aria-label="Indietro, alla mappa"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <span id="netChip" class="chip" hidden></span>
+    <button class="iconbtn sunbtn" aria-label="Modalità sole"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
   </div>
 
   <div class="trailhead">
@@ -41,10 +146,9 @@
 
   <div id="wEntry" class="entry"></div>
 
-  <div class="minimap">
-    <svg id="miniSvg" aria-label="Il percorso e la tua posizione"></svg>
-    <button id="btnOpenMap" class="pillbtn">Mappa</button>
-  </div>
+  <button id="miniBtn" class="minimap" aria-label="Apri la mappa">
+    <svg id="miniSvg" aria-hidden="true"></svg>
+  </button>
 
   <button id="nextJunction" class="junction" hidden>
     <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M6 20v-6a4 4 0 0 1 4-4h8M15 7l3 3-3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -54,13 +158,16 @@
   <div class="stats">
     <div class="stat"><div class="num"><span id="sKm">–</span> <small id="sKmU"></small></div><div class="lbl">all'arrivo</div></div>
     <div class="stat"><div class="num"><span id="sUp">–</span> <small>m</small></div><div class="lbl">di salita</div></div>
-    <div class="stat"><div class="num"><span id="sTime">–</span> <small id="sTimeU"></small></div><div class="lbl">stimati</div></div>
+    <div class="stat"><div class="num" id="sTime">–</div><div class="lbl">stimati</div></div>
   </div>
 
   <ul id="ahead" class="ahead"></ul>
 
   <div class="bottom">
-    <button id="btnMore" class="btn primary grow">Menu</button>
+    <button id="btnMap" class="btn ghost grow">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Mappa
+    </button>
     <button id="btnSos" class="sos" aria-label="SOS: tieni premuto 2 secondi">
       <svg viewBox="0 0 52 52" class="ring" aria-hidden="true"><circle cx="26" cy="26" r="24"/></svg>
       <span>SOS</span>
@@ -69,120 +176,23 @@
   <div id="sosHint" class="hint" hidden>Tieni premuto SOS per 2 secondi</div>
 </main>
 
-<!-- ============ HOME ============ -->
-<main id="scr-home" class="screen" hidden>
-  <button id="resume" class="resume" hidden>
-    <span id="resFlag"></span>
-    <span class="grow"><span class="dim small">In cammino</span><b id="resName"></b></span>
-    <span class="go">Riprendi</span>
-  </button>
-
-  <h1 class="big" id="homeTitle">Dove cammini oggi?</h1>
-
-  <form id="searchForm" class="search" role="search">
-    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-    <label for="q" class="sr">Cerca</label>
-    <input id="q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Cerca un sentiero o un posto">
-  </form>
-  <div id="searchRes" class="list" hidden></div>
-
-  <div class="stack">
-    <button class="btn primary tall" id="homeMap">
-      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      Mappa
-    </button>
-    <button class="btn tall" id="homeNear">Sentieri vicino a me</button>
-    <button class="btn tall" id="homeMine">I miei sentieri</button>
-  </div>
-
-  <div class="gpsbox bottomfix">
-    <div class="gpsrow">
-      <div class="grow"><b>Posizione GPS</b><div id="gpsState" class="dim small">Spenta</div></div>
-      <button id="gpsSwitch" class="switch" role="switch" aria-checked="false" aria-label="Posizione GPS"><span></span></button>
-    </div>
-    <div id="gpsHelp" class="where" hidden></div>
-    <div id="gpsFreq" hidden>
-      <div class="rowtext"><span class="dim small">Aggiorna ogni</span><span class="dim small">più raro = più batteria</span></div>
-      <div class="seg" id="gpsSeg">
-        <button data-gps="5">5 s</button><button data-gps="30">30 s</button><button data-gps="120">2 min</button>
-      </div>
-    </div>
-  </div>
-  <button id="rowStop" class="btn ghost" hidden>Termina il cammino</button>
-</main>
-
 <!-- ============ BIVIO ============ -->
-<main id="scr-junction" class="screen" hidden>
-  <div class="topnav">
-    <button class="iconbtn" data-go="walk" aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+<main id="scr-junction" class="screen full" hidden>
+  <div class="status">
+    <button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     <span id="jHead" class="dim"></span>
   </div>
   <h1 id="jTitle" class="big"></h1>
   <div id="jMine" class="sign mine"></div>
   <div id="jOthers" class="stack"></div>
   <p id="jNote" class="card text"></p>
-  <button class="btn primary bottomfix" data-go="walk">Ok, proseguo</button>
-</main>
-
-<!-- ============ PREPARA / VICINO A ME ============ -->
-<main id="scr-prepare" class="screen" hidden>
-  <div class="topnav">
-    <button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <div><h1 class="mid">Sentieri qui intorno</h1><div id="prepWhere" class="dim small"></div></div>
-  </div>
-  <div id="prepList" class="stack"></div>
-</main>
-
-<!-- ============ SCHEDA SENTIERO ============ -->
-<main id="scr-route" class="screen" hidden>
-  <div class="topnav">
-    <button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <span class="dim small">Sentiero</span>
-  </div>
-  <div id="routeBody"></div>
-</main>
-
-<!-- ============ I MIEI SENTIERI / OFFLINE ============ -->
-<main id="scr-history" class="screen" hidden>
-  <div class="topnav">
-    <button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <h1 id="histTitle" class="mid">I miei sentieri</h1>
-  </div>
-  <div class="seg" id="mineSeg">
-    <button data-tab="fav">Preferiti</button><button data-tab="rec">Recenti</button><button data-tab="off">Offline</button>
-  </div>
-  <div id="histList" class="stack"></div>
-  <button id="mineGiro" class="btn ghost bottomfix">Combina sentieri in un giro</button>
-</main>
-
-<!-- ============ ZONA ============ -->
-<main id="scr-zone" class="screen" hidden>
-  <div class="topnav">
-    <button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <span class="dim small">La zona</span>
-  </div>
-  <div id="zoneBody" class="stack"></div>
-</main>
-
-<!-- ============ GIRO ============ -->
-<main id="scr-giro" class="screen" hidden>
-  <div class="topnav">
-    <button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <div><h1 class="mid">Il tuo giro</h1><div class="dim small">Sentieri in ordine di percorrenza</div></div>
-  </div>
-  <div id="giroList" class="stack"></div>
-  <div id="giroSum" class="stack"></div>
-  <div class="stack bottomfix">
-    <button id="giroGo" class="btn primary">Vedi il giro e parti</button>
-    <button class="btn ghost" data-go="prepare">Aggiungi un sentiero</button>
-    <button id="giroClear" class="btn ghost">Svuota il giro</button>
-  </div>
+  <button class="btn primary bottomfix" data-back>Ok, proseguo</button>
 </main>
 
 <!-- ============ SOS ============ -->
-<main id="scr-sos" class="screen sosscreen" hidden>
-  <div class="topnav">
-    <button class="iconbtn" data-back aria-label="Chiudi"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
+<main id="scr-sos" class="screen full sosscreen" hidden>
+  <div class="status">
+    <button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     <span class="dim">Emergenza</span>
   </div>
   <h1 class="big">La tua posizione</h1>
@@ -196,21 +206,12 @@
   <p class="dim small">Leggi le coordinate all'operatore. Se non hai campo, prova a spostarti più in alto: gli SMS a volte passano anche quando le chiamate no.</p>
 </main>
 
-<!-- ============ MAPPA ============ -->
-<section id="mapLayer" class="maplayer" hidden>
-  <div id="map"></div>
-  <div class="mapbar">
-    <button id="mapClose" class="iconbtn solid" aria-label="Chiudi la mappa"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
-    <span id="mapHint" class="chip">Tocca la mappa</span>
-    <button id="mapLocate" class="iconbtn solid" aria-label="La mia posizione"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
-  </div>
-  <div id="mapSheet" class="mapsheet" hidden></div>
-</section>
+<div id="toast" class="toast" role="status" hidden></div>
 
-<div id="toast" class="toast" hidden></div>
-
-<script src="vendor/leaflet.js"></script>
-<script src="geo.js?v=7"></script>
-<script src="app.js?v=7"></script>
+<script src="vendor/maplibre-gl.js"></script>
+<script src="vendor/mlcontour.js"></script>
+<script src="geo.js?v=8"></script>
+<script src="mapstyle.js?v=8"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>

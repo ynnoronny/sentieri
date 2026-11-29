@@ -1,10 +1,10 @@
 // Sentieri: offline support.
-var VERSION = 'c7';
+var VERSION = 'c8';
 var SHELL = 'compagno-' + VERSION;
-var TILES = 'tiles-v1';
+var TILES = 'tiles-v2';
 var DATA = 'data-v1';
-var FILES = ['./', 'index.html', 'app.css?v=7', 'geo.js?v=7', 'app.js?v=7', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
-  'vendor/leaflet.js', 'vendor/leaflet.css'];
+var FILES = ['./', 'index.html', 'app.css?v=8', 'geo.js?v=8', 'mapstyle.js?v=8', 'app.js?v=8', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
+  'vendor/maplibre-gl.js', 'vendor/maplibre-gl.css', 'vendor/mlcontour.js'];
 
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(SHELL).then(function (c) {
@@ -13,7 +13,9 @@ self.addEventListener('install', function (e) {
 });
 self.addEventListener('activate', function (e) {
   e.waitUntil(caches.keys().then(function (keys) {
-    return Promise.all(keys.filter(function (k) { return (k.indexOf('compagno-') === 0 && k !== SHELL) || k.indexOf('app-') === 0; }).map(function (k) { return caches.delete(k); }));
+    return Promise.all(keys.filter(function (k) {
+      return (k.indexOf('compagno-') === 0 && k !== SHELL) || k.indexOf('app-') === 0 || k === 'tiles-v1';
+    }).map(function (k) { return caches.delete(k); }));
   }).then(function () { return self.clients.claim(); }));
 });
 
@@ -42,11 +44,16 @@ function networkFirst(req, name, max) {
 self.addEventListener('fetch', function (e) {
   var req = e.request;
   if (req.method !== 'GET') return;
-  var u = new URL(req.url), h = u.hostname;
-  if (/tile\.opentopomap\.org$/.test(h) || /basemaps\.cartocdn\.com$/.test(h) || (h === 's3.amazonaws.com' && u.pathname.indexOf('/elevation-tiles-prod/') === 0) || h === 'tile.waymarkedtrails.org' || h === 'fonts.gstatic.com' || h === 'fonts.googleapis.com') {
-    e.respondWith(cacheFirst(req, TILES, 12000)); return;
-  }
-  if ((h === 'hiking.waymarkedtrails.org' && u.pathname.indexOf('/api/') === 0) || h === 'overpass-api.de' || h === 'it.wikipedia.org' || h === 'api.inaturalist.org' || (h === 'nominatim.openstreetmap.org' && u.pathname === '/reverse')) {
+  var u = new URL(req.url), h = u.hostname, p = u.pathname;
+  // map pictures, vector tiles, elevation, fonts: saved copy first
+  var isTile = h === 'tile.waymarkedtrails.org' || h === 'server.arcgisonline.com' ||
+    (h === 's3.amazonaws.com' && p.indexOf('/elevation-tiles-prod/') === 0) ||
+    (h === 'tiles.openfreemap.org' && (/\.pbf$/.test(p) || p.indexOf('/fonts/') === 0)) ||
+    h === 'fonts.gstatic.com' || h === 'fonts.googleapis.com';
+  if (isTile) { e.respondWith(cacheFirst(req, TILES, 20000)); return; }
+  // map description (changes weekly) and trail data: fresh online, last copy offline
+  if (h === 'tiles.openfreemap.org' || (h === 'hiking.waymarkedtrails.org' && p.indexOf('/api/') === 0) || h === 'overpass-api.de' ||
+      h === 'it.wikipedia.org' || h === 'api.inaturalist.org' || (h === 'nominatim.openstreetmap.org' && p === '/reverse')) {
     e.respondWith(networkFirst(req, DATA, 2000)); return;
   }
   if (u.origin === self.location.origin) {
