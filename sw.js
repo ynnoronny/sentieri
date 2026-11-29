@@ -1,9 +1,9 @@
 // Sentieri: offline support.
-var VERSION = 'c10';
+var VERSION = 'c11';
 var SHELL = 'compagno-' + VERSION;
-var TILES = 'tiles-v2';
+var TILES = 'tiles-v3';
 var DATA = 'data-v1';
-var FILES = ['./', 'index.html', 'app.css?v=10', 'geo.js?v=10', 'mapstyle.js?v=10', 'app.js?v=10', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
+var FILES = ['./', 'index.html', 'app.css?v=11', 'geo.js?v=11', 'mapstyle.js?v=11', 'app.js?v=11', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'vendor/maplibre-gl.js', 'vendor/maplibre-gl.css', 'vendor/mlcontour.js'];
 
 self.addEventListener('install', function (e) {
@@ -14,7 +14,7 @@ self.addEventListener('install', function (e) {
 self.addEventListener('activate', function (e) {
   e.waitUntil(caches.keys().then(function (keys) {
     return Promise.all(keys.filter(function (k) {
-      return (k.indexOf('compagno-') === 0 && k !== SHELL) || k.indexOf('app-') === 0 || k === 'tiles-v1';
+      return (k.indexOf('compagno-') === 0 && k !== SHELL) || k.indexOf('app-') === 0 || k === 'tiles-v1' || k === 'tiles-v2';
     }).map(function (k) { return caches.delete(k); }));
   }).then(function () { return self.clients.claim(); }));
 });
@@ -26,7 +26,7 @@ function cacheFirst(req, name, max) {
   return caches.open(name).then(function (c) {
     return c.match(req.url).then(function (hit) {
       return hit || fetch(req).then(function (res) {
-        if (res && (res.ok || res.type === 'opaque')) c.put(req.url, res.clone()).then(function () { return trim(c, max); });
+        if (res && res.ok) c.put(req.url, res.clone()).then(function () { return trim(c, max); });
         return res;
       });
     });

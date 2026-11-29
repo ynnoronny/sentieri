@@ -79,7 +79,12 @@ button { font: inherit; color: inherit; }
 .layers { position: fixed; z-index: 22; right: 12px; top: calc(env(safe-area-inset-top, 0px) + 66px); width: min(330px, calc(100% - 24px));
   padding: 14px; border-radius: 20px; background: var(--bg); box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 14px; }
 .mapctl { position: fixed; z-index: 15; right: 12px; bottom: calc(var(--sheet-h) + 12px); display: flex; flex-direction: column; gap: 10px; transition: bottom .2s; }
+.mewrap { position: relative; width: 80px; height: 80px; pointer-events: none; }
+.mewrap .cone { position: absolute; inset: 0; width: 80px; height: 80px; display: none; }
+.mewrap.dir .cone { display: block; }
+.mewrap .me { position: absolute; left: 31px; top: 31px; }
 .me { width: 18px; height: 18px; border-radius: 50%; background: #1a6fe8; border: 3px solid #fff; box-shadow: 0 0 0 7px rgba(76,143,232,.28); }
+#mapLocate.on { background: #1a6fe8; color: #fff; }
 .tapdot { width: 16px; height: 16px; border-radius: 50%; background: #111; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
 .maplibregl-ctrl-bottom-left, .maplibregl-ctrl-bottom-right { bottom: var(--sheet-h); transition: bottom .2s; }
 .maplibregl-ctrl-attrib { font-size: 10px; }
@@ -107,6 +112,10 @@ h1.big { margin: 4px auto 0; font-family: var(--cond); font-weight: 600; font-si
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; background: var(--card); color: var(--fg2); font-size: 14px; }
 .chip.ok { background: var(--ok-bg); color: var(--ok); }
 .chip.warn { background: var(--warn-bg); color: var(--warn-fg); }
+.chip.bad { background: var(--bad-bg); color: var(--cai-soft); }
+button.chip { border: 0; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; min-height: 36px; }
+button.chip:disabled { cursor: default; opacity: 1; }
+.gpsrow.awake { margin-top: 12px; }
 
 .trailhead { display: flex; align-items: center; gap: 12px; }
 .flag { display: flex; flex-direction: column; width: 46px; border-radius: 4px; overflow: hidden; flex: none; box-shadow: 0 0 0 1px rgba(0,0,0,.15); }

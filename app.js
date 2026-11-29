@@ -14,7 +14,8 @@
   var routes = load('routes', {});        // id -> route
   var active = load('active', null);      // {id, dir}
   var offline = load('offline', {});      // id -> {tiles, at}
-  var gpsEvery = load('gps', 30);
+  var gpsEvery = load('gpsMode', 0);     // 0 = continuous, else seconds
+  var keepAwake = load('awake', true);
   var gpsOn = load('gpsOn', false);
   var gpsDenied = false;
   var lastPos = load('pos', null);        // [lat, lng]
@@ -119,6 +120,7 @@
     }
     if (name === 'walk') renderWalk();
     if (name === 'home') renderHome();
+    syncWake();
   }
   function back() {
     var prev = backStack.pop();
@@ -321,15 +323,19 @@
     ul.appendChild(li);
     renderMini();
   }
-  // status shown only when something needs attention
+  // offline map status, always visible while walking
   function renderNet() {
     var c = $('netChip'), r = activeRoute();
-    if (navigator.onLine) { c.hidden = true; return; }
+    if (!r) { c.hidden = true; return; }
     c.hidden = false;
-    var saved = r && offline[r.id];
-    c.className = 'chip ' + (saved ? 'ok' : 'warn');
-    c.textContent = saved ? 'Senza rete · zona salvata' : 'Senza rete · zona non salvata';
+    var saved = !!offline[r.id];
+    c.disabled = saved || !!saving || !navigator.onLine;
+    if (saving && saving.id === r.id) { c.className = 'chip'; c.textContent = 'Salvo la mappa… ' + saving.pct + '%'; }
+    else if (saved) { c.className = 'chip ok'; c.textContent = navigator.onLine ? 'Mappa offline ✓' : 'Senza rete · mappa salvata ✓'; }
+    else if (navigator.onLine) { c.className = 'chip warn'; c.textContent = 'Scarica la mappa per l\'offline'; }
+    else { c.className = 'chip bad'; c.textContent = 'Senza rete · mappa non salvata'; }
   }
+  $('netChip').onclick = function () { var r = activeRoute(); if (r && !offline[r.id] && navigator.onLine) saveOffline(r, null); };
   function renderMini() {
     var svg = $('miniSvg'), box = svg.getBoundingClientRect();
     var W = Math.max(200, box.width || 350), H = Math.max(120, box.height || 190);
@@ -406,6 +412,7 @@
     show('home');
     var r = activeRoute();
     if (r) { showRouteOnMap(r, !lastPos); if (lastPos) fitGuideOrMe(); }
+    if (lastPos && !guideEnd) setFollow(true);
   }
   $('btnMap').onclick = walkToMap;
   $('miniBtn').onclick = walkToMap;
@@ -417,8 +424,32 @@
   window.addEventListener('online', function () { if (current === 'walk') renderNet(); });
   window.addEventListener('offline', function () { if (current === 'walk') renderNet(); });
 
-  // ---------------- GPS (interval, battery-friendly) ----------------
-  var gpsTimer = null, gpsBusy = false, gpsCbs = [];
+  // ---------------- GPS: continuous by default, or every 30 s / 2 min to save battery ----------------
+  var gpsTimer = null, gpsWatch = null, gpsBusy = false, gpsCbs = [], gpsHeading = null;
+  function gotPos(p) {
+    var first = !gpsOn;
+    gpsOn = true; gpsDenied = false; save('gpsOn', true);
+    lastPos = [p.coords.latitude, p.coords.longitude]; lastPos.acc = p.coords.accuracy;
+    if (p.coords.heading != null && !isNaN(p.coords.heading) && (p.coords.speed || 0) > 0.7) gpsHeading = p.coords.heading;
+    save('pos', [lastPos[0], lastPos[1]]);
+    renderGps();
+    if (first) { toast('GPS attivo.'); startGps(); }
+    if (current === 'walk') renderWalk();
+    updateMapMe();
+    if (follow && map) map.easeTo({ center: [lastPos[1], lastPos[0]], padding: pad(), duration: 600 });
+    syncWake();
+  }
+  function gpsErr(err, force) {
+    if (err.code === 1) {
+      gpsOn = false; gpsDenied = true; save('gpsOn', false); stopGps();
+      renderGps('Il telefono ha bloccato la posizione per questo sito e non la chiede più da solo. Per sbloccarla: apri la pagina in Safari, tocca l\'icona a sinistra dell\'indirizzo › Impostazioni sito web › Posizione › Consenti. Se usi l\'icona sulla Home, toglila e riaggiungila da Safari.');
+      if (current !== 'home') toast('Posizione bloccata dal telefono: vedi il pannello della mappa.', 4000);
+    } else {
+      if (force && !gpsOn) { gpsOn = true; save('gpsOn', true); startGps(); }
+      renderGps(null, 'Attiva · cerco il segnale, meglio all\'aperto');
+    }
+    if (current === 'walk') renderWalk();
+  }
   // force = asked by a tap: turns the GPS on and lets the phone show its permission prompt.
   function fix(cb, force) {
     if (!('geolocation' in navigator)) { gpsDenied = true; renderGps('Questo browser non dà accesso alla posizione.'); if (cb) cb(null); return; }
@@ -428,28 +459,9 @@
     gpsBusy = true;
     if (force && !gpsOn) renderGps(null, 'Chiedo il permesso al telefono…');
     function done(p) { gpsBusy = false; var l = gpsCbs; gpsCbs = []; l.forEach(function (f) { f(p); }); }
-    navigator.geolocation.getCurrentPosition(function (p) {
-      var first = !gpsOn;
-      gpsOn = true; gpsDenied = false; save('gpsOn', true);
-      lastPos = [p.coords.latitude, p.coords.longitude]; lastPos.acc = p.coords.accuracy;
-      save('pos', [lastPos[0], lastPos[1]]);
-      renderGps();
-      if (first) { toast('GPS attivo.'); startGps(); }
-      if (current === 'walk') renderWalk();
-      updateMapMe();
-      done(lastPos);
-    }, function (err) {
-      if (err.code === 1) {
-        gpsOn = false; gpsDenied = true; save('gpsOn', false); stopGps();
-        renderGps('Il telefono ha bloccato la posizione per questo sito e non la chiede più da solo. Per sbloccarla: apri la pagina in Safari, tocca l\'icona a sinistra dell\'indirizzo › Impostazioni sito web › Posizione › Consenti. Se usi l\'icona sulla Home, toglila e riaggiungila da Safari.');
-        if (current !== 'home') toast('Posizione bloccata dal telefono: vedi il pannello della mappa.', 4000);
-      } else {
-        if (force) { gpsOn = true; save('gpsOn', true); startGps(); }
-        renderGps(null, 'Attiva · cerco il segnale, meglio all\'aperto');
-      }
-      if (current === 'walk') renderWalk();
-      done(null);
-    }, { enableHighAccuracy: true, timeout: 25000, maximumAge: force ? 0 : Math.min(gpsEvery, 30) * 500 });
+    navigator.geolocation.getCurrentPosition(function (p) { gotPos(p); done(lastPos); },
+      function (err) { gpsErr(err, force); done(null); },
+      { enableHighAccuracy: true, timeout: 25000, maximumAge: force ? 0 : 5000 });
   }
   function renderGps(help, state) {
     var sw = $('gpsSwitch');
@@ -460,26 +472,82 @@
     var hb = $('gpsHelp');
     if (help) { hb.textContent = help; hb.hidden = false; } else if (gpsOn || help === '') hb.hidden = true;
     document.querySelectorAll('#gpsSeg button').forEach(function (b) { b.classList.toggle('on', +b.dataset.gps === gpsEvery); });
+    var aw = $('awakeSwitch'); aw.classList.toggle('on', keepAwake); aw.setAttribute('aria-checked', keepAwake ? 'true' : 'false');
     if (current === 'home') refitLow();
   }
   $('gpsSwitch').onclick = function () {
     if (gpsOn) {
-      gpsOn = false; save('gpsOn', false); stopGps();
+      gpsOn = false; save('gpsOn', false); stopGps(); setFollow(false);
       lastPos = null; save('pos', null);
-      updateMapMe();
+      updateMapMe(); syncWake();
       renderGps('');
-    } else fix(null, true);
+    } else { enableCompass(); fix(null, true); }
   };
   $('gpsSeg').addEventListener('click', function (e) {
     var b = e.target.closest('button'); if (!b) return;
-    gpsEvery = +b.dataset.gps; save('gps', gpsEvery); renderGps(); startGps();
+    gpsEvery = +b.dataset.gps; save('gpsMode', gpsEvery); renderGps(); startGps();
   });
+  $('awakeSwitch').onclick = function () { keepAwake = !keepAwake; save('awake', keepAwake); renderGps(); syncWake(); };
   function startGps() {
-    stopGps(); if (!gpsOn) return;
-    gpsTimer = setInterval(function () { if (!document.hidden) fix(); }, gpsEvery * 1000);
+    stopGps(); if (!gpsOn || !('geolocation' in navigator)) return;
+    if (gpsEvery === 0) {
+      gpsWatch = navigator.geolocation.watchPosition(gotPos, function (err) { if (err.code === 1) gpsErr(err, false); },
+        { enableHighAccuracy: true, maximumAge: 2000, timeout: 30000 });
+    } else gpsTimer = setInterval(function () { if (!document.hidden) fix(); }, gpsEvery * 1000);
   }
-  function stopGps() { if (gpsTimer) clearInterval(gpsTimer); gpsTimer = null; }
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && gpsOn) fix(); });
+  function stopGps() {
+    if (gpsTimer) clearInterval(gpsTimer); gpsTimer = null;
+    if (gpsWatch != null) navigator.geolocation.clearWatch(gpsWatch); gpsWatch = null;
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && gpsOn) { startGps(); fix(); }
+    syncWake();
+  });
+
+  // ---------------- compass: which way you are facing ----------------
+  var heading = null, compassOn = false, rotT = 0;
+  function enableCompass() {
+    if (compassOn || !window.DeviceOrientationEvent) return;
+    var go = function () {
+      compassOn = true;
+      window.addEventListener('deviceorientationabsolute', onOrient, true);
+      window.addEventListener('deviceorientation', onOrient, true);
+    };
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+      DeviceOrientationEvent.requestPermission().then(function (s) { if (s === 'granted') go(); }).catch(function () {});
+    } else go();
+  }
+  function onOrient(e) {
+    var h = null;
+    if (typeof e.webkitCompassHeading === 'number' && !isNaN(e.webkitCompassHeading)) h = e.webkitCompassHeading;
+    else if (e.absolute && typeof e.alpha === 'number') h = 360 - e.alpha;
+    if (h == null) return;
+    var so = (screen.orientation && typeof screen.orientation.angle === 'number') ? screen.orientation.angle : (window.orientation || 0);
+    heading = (h + so + 360) % 360;
+    var now = Date.now(); if (now - rotT < 100) return; rotT = now;
+    paintHeading();
+  }
+  function paintHeading() {
+    if (!meMarker) return;
+    var h = heading != null ? heading : gpsHeading;
+    meMarker.getElement().classList.toggle('dir', h != null);
+    if (h != null) meMarker.setRotation(h);
+  }
+
+  // ---------------- keep the screen on while walking (GPS stops when the screen locks) ----------------
+  var wakeLock = null, follow = false;
+  function wantAwake() { return keepAwake && gpsOn && !document.hidden && (current === 'walk' || follow); }
+  function syncWake() {
+    if (wantAwake()) {
+      if (!wakeLock && navigator.wakeLock) navigator.wakeLock.request('screen').then(function (w) { wakeLock = w; w.addEventListener('release', function () { wakeLock = null; }); }).catch(function () {});
+    } else if (wakeLock) { wakeLock.release().catch(function () {}); wakeLock = null; }
+  }
+  function setFollow(on) {
+    follow = !!on;
+    $('mapLocate').classList.toggle('on', follow);
+    $('mapLocate').setAttribute('aria-pressed', follow ? 'true' : 'false');
+    syncWake();
+  }
 
   // ---------------- junction ----------------
   function openJunction(x) {
@@ -603,7 +671,7 @@
   }
   $('homeNear').onclick = function () { openNear(); };
   $('homeMine').onclick = function () { openMine(); };
-  $('resume').onclick = function () { show('walk'); };
+  $('resume').onclick = function () { enableCompass(); show('walk'); };
   $('rowStop').onclick = function () {
     if (this.dataset.sure !== '1') { this.dataset.sure = '1'; this.textContent = 'Sicuro? Tocca di nuovo per terminare'; return; }
     this.dataset.sure = ''; this.textContent = 'Termina il cammino';
@@ -808,12 +876,14 @@
     if (shownRoute !== r) showRouteOnMap(r, true);
   }
   function startRoute(r, dir) {
+    enableCompass();
     active = { id: r.id, dir: dir }; save('active', active);
     r.used = Date.now(); saveRoutes();
     backStack = [];
     show('walk');
     if (!gpsOn) fix(null, true);
     if (!offline[r.id] && navigator.onLine) saveOffline(r, null);
+    else if (!offline[r.id]) renderNet();
   }
 
   // ---------------- combined walks ----------------
@@ -1112,8 +1182,8 @@
       if (!view3d) map.touchZoomRotate.disableRotation();
       if (view3d) map.setPitch(55);
       map.on('click', onMapTap);
-      map.on('dragstart', function () { if (PANES[current] && sheetState !== 'low') setSheet('low'); closeSearch(); });
-      map.on('error', function () {});
+      map.on('dragstart', function () { setFollow(false); if (PANES[current] && sheetState !== 'low') setSheet('low'); closeSearch(); });
+      map.on('error', function (ev) { if (!navigator.onLine && ev && (ev.tile || ev.sourceId)) offlineHint(); });
       updateMapMe();
     } catch (e) {
       map = null;
@@ -1160,8 +1230,13 @@
   function updateMapMe() {
     if (!map) return;
     if (!lastPos) { if (meMarker) { meMarker.remove(); meMarker = null; } updateGuide(); return; }
-    if (!meMarker) { var el = document.createElement('div'); el.className = 'me'; meMarker = new maplibregl.Marker({ element: el }); }
+    if (!meMarker) {
+      var el = document.createElement('div'); el.className = 'mewrap';
+      el.innerHTML = '<svg class="cone" viewBox="0 0 80 80" aria-hidden="true"><defs><radialGradient id="cg" cx="40" cy="40" r="38" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#3b8cff" stop-opacity=".75"/><stop offset="1" stop-color="#3b8cff" stop-opacity="0"/></radialGradient></defs><path d="M40 40 L22 6 A38 38 0 0 1 58 6 Z" fill="url(#cg)"/></svg><div class="me"></div>';
+      meMarker = new maplibregl.Marker({ element: el, rotationAlignment: 'map', pitchAlignment: 'map' });
+    }
     meMarker.setLngLat([lastPos[1], lastPos[0]]).addTo(map);
+    paintHeading();
     updateGuide();
   }
   // straight dashed line to the nearest point of the trail, when you are off it
@@ -1179,13 +1254,20 @@
       hint.hidden = !PANES[current];
     } else { setOverlay('guide', EMPTY); hint.hidden = true; }
   }
+  var offT = 0;
+  function offlineHint() {
+    var now = Date.now(); if (now - offT < 8000) return; offT = now;
+    toast('Senza rete: questa parte di mappa non è salvata. La traccia e la tua posizione restano visibili.', 5000);
+  }
   function fitGuideOrMe() {
     if (!map || !lastPos) return;
     if (guideEnd) fitLine([lastPos, guideEnd]); else flyTo(lastPos, 15);
   }
   $('mapLocate').onclick = function () {
-    closeLayers();
-    fix(function (p) { if (p) flyTo(p, 15); else toast(gpsDenied ? 'Posizione negata dal telefono: vedi il pannello.' : 'Posizione non disponibile ora.'); }, true);
+    closeLayers(); enableCompass();
+    if (follow) { setFollow(false); return; }
+    if (lastPos && gpsOn) { setFollow(true); flyTo(lastPos, 15); return; }
+    fix(function (p) { if (p) { setFollow(true); flyTo(p, 15); } else toast(gpsDenied ? 'Posizione negata dal telefono: vedi il pannello.' : 'Posizione non disponibile ora.'); }, true);
   };
 
   // ---------------- map type, sun mode, 3D ----------------
@@ -1229,22 +1311,25 @@
 
   // ---------------- offline zones ----------------
   var TRAIL_URL = MapStyle.TRAILS;
-  function tilesFor(line, zmin, zmax) {
-    var b = bboxOf(line, 500), out = [];
+  // tiles covering the trail and a wide margin around it (corridorM limits the most detailed zooms)
+  function tilesFor(line, zmin, zmax, padM, corridorM) {
+    var b = bboxOf(line, padM), out = [];
     for (var z = zmin; z <= zmax; z++) {
       var x0 = lon2x(b[1], z), x1 = lon2x(b[3], z), y0 = lat2y(b[2], z), y1 = lat2y(b[0], z);
       for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) {
-        var lon = (x + .5) / Math.pow(2, z) * 360 - 180;
-        var n = Math.PI - 2 * Math.PI * (y + .5) / Math.pow(2, z);
-        var lat = 180 / Math.PI * Math.atan(.5 * (Math.exp(n) - Math.exp(-n)));
-        var tileM = 40075016 * Math.cos(lat * Math.PI / 180) / Math.pow(2, z);
-        if (z >= 13 && nearLine(line, [lat, lon]) > tileM * 1.2) continue;
+        if (corridorM) {
+          var lon = (x + .5) / Math.pow(2, z) * 360 - 180;
+          var n = Math.PI - 2 * Math.PI * (y + .5) / Math.pow(2, z);
+          var lat = 180 / Math.PI * Math.atan(.5 * (Math.exp(n) - Math.exp(-n)));
+          var tileM = 40075016 * Math.cos(lat * Math.PI / 180) / Math.pow(2, z);
+          if (nearLine(line, [lat, lon]) > corridorM + tileM * 0.75) continue;
+        }
         out.push([z, x, y]);
       }
     }
     return out;
   }
-  function nearLine(line, p) { var best = Infinity; for (var i = 0; i < line.length; i += 3) best = Math.min(best, G.dist(line[i], p)); return best; }
+  function nearLine(line, p) { var best = Infinity, step = Math.max(1, Math.floor(line.length / 400)); for (var i = 0; i < line.length; i += step) best = Math.min(best, G.dist(line[i], p)); return best; }
   function lon2x(lon, z) { return Math.floor((lon + 180) / 360 * Math.pow(2, z)); }
   function lat2y(lat, z) { var r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z)); }
   function fill(tpl, t) { return tpl.replace('{z}', t[0]).replace('{x}', t[1]).replace('{y}', t[2]); }
@@ -1252,38 +1337,75 @@
     try { var s = map && map.getSource('omt'); if (s && s.tiles && s.tiles[0]) return Promise.resolve(s.tiles[0]); } catch (e) {}
     return getJSON(MapStyle.OMT).then(function (j) { return j.tiles && j.tiles[0]; }).catch(function () { return null; });
   }
+  function offlineUrls(line, vt, area) {
+    var urls = [];
+    if (vt) tilesFor(line, 9, 14, area ? 0 : 1500).forEach(function (t) { urls.push(fill(vt, t)); });
+    tilesFor(line, 9, 12, area ? 0 : 1500).forEach(function (t) { urls.push(fill(DEM_URL, t)); });
+    tilesFor(line, 12, 15, area ? 0 : 1000).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
+    tilesFor(line, 16, 16, area ? 0 : 0, area ? 0 : 700).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
+    if (mapKind === 'sat') tilesFor(line, 12, 16, area ? 0 : 400, area ? 0 : 700).forEach(function (t) { urls.push(MapStyle.SAT.replace('{z}', t[0]).replace('{y}', t[2]).replace('{x}', t[1])); });
+    ['Noto Sans Regular', 'Noto Sans Bold'].forEach(function (f) {
+      ['0-255', '256-511', '8192-8447'].forEach(function (rg) { urls.push(MapStyle.GLYPHS.replace('{fontstack}', encodeURIComponent(f)).replace('{range}', rg)); });
+    });
+    urls.push(MapStyle.OMT);
+    return urls;
+  }
+  var saving = null; // { id, pct }
+  function download(urls, onPct) {
+    var done = 0, failed = 0, i = 0;
+    function next() {
+      if (i >= urls.length) return Promise.resolve();
+      var u = urls[i++];
+      var opt = u.indexOf('/fonts/') >= 0; // letter shapes: nice to have, not essential
+      return fetch(u, { mode: 'cors' }).then(function (res) { if (res.ok) done++; else if (!opt) failed++; }, function () { if (!opt) failed++; }).then(function () {
+        onPct(Math.round((done + failed) / urls.length * 100));
+        return next();
+      });
+    }
+    return Promise.all([next(), next(), next(), next(), next(), next()]).then(function () { return { done: done, failed: failed, total: urls.length }; });
+  }
   function saveOffline(r, btn) {
     if (!r.line.length) { toast('Questo sentiero non ha un tracciato da salvare.'); return; }
-    if (!navigator.onLine) { toast('Serve la rete per salvare la zona.'); return; }
+    if (!navigator.onLine) { toast('Serve la rete per salvare la mappa.'); return; }
+    if (saving) return;
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
     var label = btn && btn.querySelector('span');
+    saving = { id: r.id, pct: 0 };
     if (btn) { btn.disabled = true; label.textContent = 'Salvo… 0%'; }
+    if (current === 'walk') renderNet();
     vectorTemplate().then(function (vt) {
-      var urls = [];
-      if (vt) tilesFor(r.line, 10, 14).forEach(function (t) { urls.push(fill(vt, t)); });
-      tilesFor(r.line, 10, 12).forEach(function (t) { urls.push(fill(DEM_URL, t)); });
-      tilesFor(r.line, 12, 16).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
-      if (mapKind === 'sat') tilesFor(r.line, 12, 16).forEach(function (t) { urls.push(MapStyle.SAT.replace('{z}', t[0]).replace('{y}', t[2]).replace('{x}', t[1])); });
-      ['Noto Sans Regular', 'Noto Sans Bold'].forEach(function (f) { urls.push(MapStyle.GLYPHS.replace('{fontstack}', encodeURIComponent(f)).replace('{range}', '0-255')); });
-      urls = urls.slice(0, 1500);
-      var done = 0, failed = 0, i = 0;
-      function next() {
-        if (i >= urls.length) return Promise.resolve();
-        var u = urls[i++];
-        var cors = u.indexOf('waymarkedtrails') < 0 && u.indexOf('arcgisonline') < 0;
-        return fetch(u, { mode: cors ? 'cors' : 'no-cors' }).then(function () { done++; }, function () { failed++; }).then(function () {
-          if (label) label.textContent = 'Salvo… ' + Math.round((done + failed) / urls.length * 100) + '%';
-          return next();
-        });
-      }
-      return Promise.all([next(), next(), next(), next()]).then(function () {
-        offline[r.id] = { tiles: done, at: Date.now(), name: (r.ref ? r.ref + ' · ' : '') + r.name };
-        save('offline', offline);
-        if (btn) { btn.disabled = false; btn.classList.add('on'); label.textContent = 'Offline ✓'; }
-        else toast('Zona del sentiero salvata: funziona anche senza rete.');
+      return download(offlineUrls(r.line, vt, false).slice(0, 4000), function (pct) {
+        saving.pct = pct;
+        if (label) label.textContent = 'Salvo… ' + pct + '%';
+        if (current === 'walk') renderNet();
+      }).then(function (res) {
+        saving = null;
+        var ok = vt && res.failed <= res.total * 0.03;
+        if (ok) { offline[r.id] = { tiles: res.done, at: Date.now(), name: (r.ref ? r.ref + ' · ' : '') + r.name }; save('offline', offline); }
+        if (btn) { btn.disabled = false; btn.classList.toggle('on', !!ok); label.textContent = ok ? 'Offline ✓' : 'Riprova'; }
+        toast(ok ? 'Mappa del sentiero salvata: funziona anche senza rete.' : 'Download incompleto (' + res.failed + ' pezzi mancanti). Riprova con più segnale.', 4500);
         if (current === 'walk') renderNet();
       });
-    });
+    }).catch(function () { saving = null; if (btn) { btn.disabled = false; label.textContent = 'Riprova'; } if (current === 'walk') renderNet(); });
   }
+  // save the area you are looking at, for walks without a chosen trail
+  $('saveArea').onclick = function () {
+    if (!map) return;
+    if (!navigator.onLine) { toast('Serve la rete per salvare la mappa.'); return; }
+    if (map.getZoom() < 11.5) { toast('Avvicina la mappa: l\'area è troppo grande da salvare.'); return; }
+    if (saving) { toast('Sto già salvando, attendi.'); return; }
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+    var bd = map.getBounds(), line = [[bd.getSouth(), bd.getWest()], [bd.getNorth(), bd.getEast()]], btn = this;
+    saving = { id: 'area', pct: 0 }; btn.disabled = true; btn.textContent = 'Salvo l\'area… 0%';
+    vectorTemplate().then(function (vt) {
+      return download(offlineUrls(line, vt, true).slice(0, 4000), function (pct) { btn.textContent = 'Salvo l\'area… ' + pct + '%'; }).then(function (res) {
+        saving = null; btn.disabled = false; btn.textContent = 'Salva quest\'area per l\'offline';
+        var ok = vt && res.failed <= res.total * 0.03;
+        if (ok) { offline['area-' + Date.now()] = { tiles: res.done, at: Date.now(), name: 'Area salvata' }; save('offline', offline); }
+        toast(ok ? 'Area salvata: la vedi anche senza rete.' : 'Download incompleto. Riprova con più segnale.', 4000);
+      });
+    }).catch(function () { saving = null; btn.disabled = false; btn.textContent = 'Salva quest\'area per l\'offline'; });
+  };
 
   // ---------------- start ----------------
   renderLayers();

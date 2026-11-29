@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=Barlow:wght@400;500;600&display=swap">
 <link rel="stylesheet" href="vendor/maplibre-gl.css">
-<link rel="stylesheet" href="app.css?v=10">
+<link rel="stylesheet" href="app.css?v=11">
 <script>try { if (JSON.parse(localStorage.getItem('s.sun'))) document.documentElement.setAttribute('data-sun', ''); } catch (e) {}</script>
 </head>
 <body>
@@ -49,10 +49,11 @@
     <div class="grow"><b>Vista 3D</b><div class="dim small">Montagne in rilievo · usa più batteria</div></div>
     <button id="d3Switch" class="switch" role="switch" aria-checked="false" aria-label="Vista 3D"><span></span></button>
   </div>
+  <button id="saveArea" class="btn ghost">Salva quest'area per l'offline</button>
 </div>
 
 <div class="mapctl">
-  <button id="mapLocate" class="iconbtn solid" aria-label="La mia posizione"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+  <button id="mapLocate" class="iconbtn solid" aria-label="Segui la mia posizione" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
 </div>
 
 <!-- ============ PANNELLO DAL BASSO ============ -->
@@ -77,8 +78,12 @@
         </div>
         <div id="gpsHelp" class="where" hidden></div>
         <div id="gpsFreq" hidden>
-          <div class="rowtext"><span class="dim small">Aggiorna ogni</span><span class="dim small">più raro = più batteria</span></div>
-          <div class="seg" id="gpsSeg"><button data-gps="5">5 s</button><button data-gps="30">30 s</button><button data-gps="120">2 min</button></div>
+          <div class="rowtext"><span class="dim small">Aggiornamento</span><span class="dim small">più raro = più batteria</span></div>
+          <div class="seg" id="gpsSeg"><button data-gps="0">Continuo</button><button data-gps="30">30 s</button><button data-gps="120">2 min</button></div>
+          <div class="gpsrow awake">
+            <div class="grow"><b>Schermo acceso in cammino</b><div class="dim small">Con lo schermo spento il GPS si ferma</div></div>
+            <button id="awakeSwitch" class="switch" role="switch" aria-checked="true" aria-label="Schermo acceso in cammino"><span></span></button>
+          </div>
         </div>
       </div>
       <button id="rowStop" class="btn ghost" hidden>Termina il cammino</button>
@@ -129,7 +134,7 @@
 <main id="scr-walk" class="screen full" hidden>
   <div class="status">
     <button class="iconbtn" data-back aria-label="Indietro, alla mappa"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <span id="netChip" class="chip" hidden></span>
+    <button id="netChip" class="chip" hidden></button>
     <button class="iconbtn sunbtn" aria-label="Modalità sole"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
   </div>
 
@@ -211,8 +216,8 @@
 
 <script src="vendor/maplibre-gl.js"></script>
 <script src="vendor/mlcontour.js"></script>
-<script src="geo.js?v=10"></script>
-<script src="mapstyle.js?v=10"></script>
-<script src="app.js?v=10"></script>
+<script src="geo.js?v=11"></script>
+<script src="mapstyle.js?v=11"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>
