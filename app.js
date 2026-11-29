@@ -40,6 +40,7 @@
   var toastT;
   function toast(msg, ms) {
     var t = $('toast'); t.textContent = msg; t.hidden = false;
+    t.classList.toggle('low', !PANES[current]);
     clearTimeout(toastT); toastT = setTimeout(function () { t.hidden = true; }, ms || 2800);
   }
   function flagHTML(ref) { return '<span class="flag"><span></span><b>' + esc(ref || '·') + '</b><span></span></span>'; }
