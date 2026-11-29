@@ -1339,10 +1339,11 @@
   }
   function offlineUrls(line, vt, area) {
     var urls = [];
-    if (vt) tilesFor(line, 9, 14, area ? 0 : 1500).forEach(function (t) { urls.push(fill(vt, t)); });
-    tilesFor(line, 9, 12, area ? 0 : 1500).forEach(function (t) { urls.push(fill(DEM_URL, t)); });
-    tilesFor(line, 12, 15, area ? 0 : 1000).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
-    tilesFor(line, 16, 16, area ? 0 : 0, area ? 0 : 700).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
+    // the whole trail plus 3 km on every side; the sharpest trail tiles within 1,5 km of the path
+    if (vt) tilesFor(line, 9, 14, area ? 0 : 3000).forEach(function (t) { urls.push(fill(vt, t)); });
+    tilesFor(line, 9, 12, area ? 0 : 3000).forEach(function (t) { urls.push(fill(DEM_URL, t)); });
+    tilesFor(line, 12, 15, area ? 0 : 3000).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
+    tilesFor(line, 16, 16, area ? 0 : 1500, area ? 0 : 1500).forEach(function (t) { urls.push(fill(TRAIL_URL, t)); });
     if (mapKind === 'sat') tilesFor(line, 12, 16, area ? 0 : 400, area ? 0 : 700).forEach(function (t) { urls.push(MapStyle.SAT.replace('{z}', t[0]).replace('{y}', t[2]).replace('{x}', t[1])); });
     ['Noto Sans Regular', 'Noto Sans Bold'].forEach(function (f) {
       ['0-255', '256-511', '8192-8447'].forEach(function (rg) { urls.push(MapStyle.GLYPHS.replace('{fontstack}', encodeURIComponent(f)).replace('{range}', rg)); });
