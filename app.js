@@ -82,8 +82,26 @@
   }
   function back() {
     var prev = backStack.pop();
+    if (prev === 'map') {
+      // came here from the map: go back to the same spot of the map, with its list
+      show(backStack.pop() || (active ? 'walk' : 'home'), true);
+      reopenMap();
+      return;
+    }
     if (!prev) prev = active ? 'walk' : 'home';
     show(prev, true);
+  }
+  // leave the map for another screen, remembering to come back to it
+  function fromMap(go) {
+    $('mapLayer').hidden = true;
+    go();
+    backStack.push('map');
+  }
+  function reopenMap() {
+    $('mapLayer').hidden = false;
+    $('mapSheet').hidden = !$('mapSheet').childElementCount;
+    stopGps();
+    setTimeout(function () { if (map) map.invalidateSize(); }, 50);
   }
   document.addEventListener('click', function (e) {
     var go = e.target.closest('[data-go]');
@@ -1042,7 +1060,7 @@
     zc.innerHTML = '<div class="top"><svg viewBox="0 0 24 24" width="22" height="22" class="ic yellow" aria-hidden="true"><path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>' +
       '<div class="grow"><div class="name" data-zn>Questo punto</div><div class="sub" data-zs>Cerco quota e paesaggio…</div></div>' +
       '<span class="dim small">Scopri</span></div>';
-    zc.onclick = function () { $('mapLayer').hidden = true; sh.hidden = true; openZone(ll, zname); };
+    zc.onclick = function () { fromMap(function () { openZone(ll, zname); }); };
     sh.appendChild(zc); sh.hidden = false;
     demInfo(ll).then(function (d) { if (seq === tapSeq) zc.querySelector('[data-zs]').textContent = landscape(d) + ' · ' + d.ele + ' m'; })
       .catch(function () { if (seq === tapSeq) zc.querySelector('[data-zs]').textContent = 'Tocca per scoprire la zona'; });
@@ -1058,7 +1076,7 @@
         var list = (res.results || []).sort(function (a, b) { return (ORDER[a.group] || 0) - (ORDER[b.group] || 0); });
         list.slice(0, 6).forEach(function (it) {
           var b = routeRow(it);
-          b.onclick = function () { $('mapLayer').hidden = true; sh.hidden = true; openRoute(it.id); };
+          b.onclick = function () { fromMap(function () { openRoute(it.id); }); };
           var st = document.createElement('button'); st.className = 'iconbtn star' + (isFav(it.id) ? ' on' : ''); st.setAttribute('aria-label', 'Preferito');
           st.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg>';
           st.onclick = function (ev) { ev.stopPropagation(); var on = toggleFav(it.id); st.classList.toggle('on', on); toast(on ? 'Aggiunto ai preferiti.' : 'Tolto dai preferiti.'); };
