@@ -24,6 +24,9 @@
   var sun = !!load('sun', false);
   var mapKind = load('mapKind', 'map');   // 'map' | 'sat'
   var view3d = !!load('d3', false);
+  // version of the saved maps: older saves (smaller margin, or in a cache that was emptied) are not trusted
+  var OFFLINE_V = 2;
+  function isSaved(id) { var o = offline[id]; return !!(o && o.v >= OFFLINE_V); }
   function saveRoutes() {
     if (!save('routes', routes)) {
       var ids = Object.keys(routes).sort(function (a, b) { return (routes[a].used || 0) - (routes[b].used || 0); });
@@ -328,14 +331,14 @@
     var c = $('netChip'), r = activeRoute();
     if (!r) { c.hidden = true; return; }
     c.hidden = false;
-    var saved = !!offline[r.id];
+    var saved = isSaved(r.id);
     c.disabled = saved || !!saving || !navigator.onLine;
     if (saving && saving.id === r.id) { c.className = 'chip'; c.textContent = 'Salvo la mappa… ' + saving.pct + '%'; }
     else if (saved) { c.className = 'chip ok'; c.textContent = navigator.onLine ? 'Mappa offline ✓' : 'Senza rete · mappa salvata ✓'; }
     else if (navigator.onLine) { c.className = 'chip warn'; c.textContent = 'Scarica la mappa per l\'offline'; }
     else { c.className = 'chip bad'; c.textContent = 'Senza rete · mappa non salvata'; }
   }
-  $('netChip').onclick = function () { var r = activeRoute(); if (r && !offline[r.id] && navigator.onLine) saveOffline(r, null); };
+  $('netChip').onclick = function () { var r = activeRoute(); if (r && !isSaved(r.id) && navigator.onLine) saveOffline(r, null); };
   function renderMini() {
     var svg = $('miniSvg'), box = svg.getBoundingClientRect();
     var W = Math.max(200, box.width || 350), H = Math.max(120, box.height || 190);
@@ -827,7 +830,7 @@
     var A = dir > 0 ? e.from : e.to, B = dir > 0 ? e.to : e.from;
     var water = (r.pois || []).filter(function (p) { return p.type === 'water'; }).length;
     var huts = (r.pois || []).filter(function (p) { return p.type === 'hut' || p.type === 'shelter'; }).length;
-    var isOff = !!offline[r.id], inDraft = draft.indexOf(String(r.id)) >= 0;
+    var isOff = isSaved(r.id), inDraft = draft.indexOf(String(r.id)) >= 0;
 
     var where = '';
     if (lastPos && gpsOn && r.line.length) {
@@ -882,8 +885,8 @@
     backStack = [];
     show('walk');
     if (!gpsOn) fix(null, true);
-    if (!offline[r.id] && navigator.onLine) saveOffline(r, null);
-    else if (!offline[r.id]) renderNet();
+    if (!isSaved(r.id) && navigator.onLine) saveOffline(r, null);
+    else if (!isSaved(r.id)) renderNet();
   }
 
   // ---------------- combined walks ----------------
@@ -978,7 +981,7 @@
       id = String(id);
       var r = routes[id], row = document.createElement('div'); row.className = 'rcard'; row.setAttribute('role', 'button'); row.tabIndex = 0;
       row.innerHTML = '<div class="top">' + (r ? flagOf(r) : flagHTML('·')) + '<div class="grow"><div class="name">' + esc(r ? r.name : 'Sentiero') + '</div>' +
-        '<div class="sub">' + (r ? esc(kmTxt(r.len || 0)) : '') + (offline[id] ? ' · offline' : '') + '</div></div>' +
+        '<div class="sub">' + (r ? esc(kmTxt(r.len || 0)) : '') + (isSaved(id) ? ' · offline' : offline[id] ? ' · offline da aggiornare' : '') + '</div></div>' +
         '<button class="iconbtn" data-del aria-label="' + (mineTab === 'fav' ? 'Togli dai preferiti' : mineTab === 'off' ? 'Togli dalle zone offline' : 'Elimina') + '"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button></div>';
       row.onclick = function () { openRoute(id.charAt(0) === 'g' ? id : +id); };
       row.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') row.onclick(); });
@@ -1365,16 +1368,16 @@
     }
     return Promise.all([next(), next(), next(), next(), next(), next()]).then(function () { return { done: done, failed: failed, total: urls.length }; });
   }
-  function saveOffline(r, btn) {
-    if (!r.line.length) { toast('Questo sentiero non ha un tracciato da salvare.'); return; }
-    if (!navigator.onLine) { toast('Serve la rete per salvare la mappa.'); return; }
-    if (saving) return;
+  function saveOffline(r, btn, quiet) {
+    if (!r.line || !r.line.length) { if (!quiet) toast('Questo sentiero non ha un tracciato da salvare.'); return Promise.resolve(false); }
+    if (!navigator.onLine) { if (!quiet) toast('Serve la rete per salvare la mappa.'); return Promise.resolve(false); }
+    if (saving) return Promise.resolve(false);
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
     var label = btn && btn.querySelector('span');
     saving = { id: r.id, pct: 0 };
     if (btn) { btn.disabled = true; label.textContent = 'Salvo… 0%'; }
     if (current === 'walk') renderNet();
-    vectorTemplate().then(function (vt) {
+    return vectorTemplate().then(function (vt) {
       return download(offlineUrls(r.line, vt, false).slice(0, 4000), function (pct) {
         saving.pct = pct;
         if (label) label.textContent = 'Salvo… ' + pct + '%';
@@ -1382,12 +1385,13 @@
       }).then(function (res) {
         saving = null;
         var ok = vt && res.failed <= res.total * 0.03;
-        if (ok) { offline[r.id] = { tiles: res.done, at: Date.now(), name: (r.ref ? r.ref + ' · ' : '') + r.name }; save('offline', offline); }
+        if (ok) { offline[r.id] = { v: OFFLINE_V, tiles: res.done, at: Date.now(), name: (r.ref ? r.ref + ' · ' : '') + r.name }; save('offline', offline); }
         if (btn) { btn.disabled = false; btn.classList.toggle('on', !!ok); label.textContent = ok ? 'Offline ✓' : 'Riprova'; }
-        toast(ok ? 'Mappa del sentiero salvata: funziona anche senza rete.' : 'Download incompleto (' + res.failed + ' pezzi mancanti). Riprova con più segnale.', 4500);
+        if (!quiet) toast(ok ? 'Mappa del sentiero salvata: funziona anche senza rete.' : 'Download incompleto (' + res.failed + ' pezzi mancanti). Riprova con più segnale.', 4500);
         if (current === 'walk') renderNet();
+        return !!ok;
       });
-    }).catch(function () { saving = null; if (btn) { btn.disabled = false; label.textContent = 'Riprova'; } if (current === 'walk') renderNet(); });
+    }).catch(function () { saving = null; if (btn) { btn.disabled = false; label.textContent = 'Riprova'; } if (current === 'walk') renderNet(); return false; });
   }
   // save the area you are looking at, for walks without a chosen trail
   $('saveArea').onclick = function () {
@@ -1402,11 +1406,56 @@
       return download(offlineUrls(line, vt, true).slice(0, 4000), function (pct) { btn.textContent = 'Salvo l\'area… ' + pct + '%'; }).then(function (res) {
         saving = null; btn.disabled = false; btn.textContent = 'Salva quest\'area per l\'offline';
         var ok = vt && res.failed <= res.total * 0.03;
-        if (ok) { offline['area-' + Date.now()] = { tiles: res.done, at: Date.now(), name: 'Area salvata' }; save('offline', offline); }
+        if (ok) { offline['area-' + Date.now()] = { v: OFFLINE_V, line: line, tiles: res.done, at: Date.now(), name: 'Area salvata' }; save('offline', offline); }
         toast(ok ? 'Area salvata: la vedi anche senza rete.' : 'Download incompleto. Riprova con più segnale.', 4000);
       });
     }).catch(function () { saving = null; btn.disabled = false; btn.textContent = 'Salva quest\'area per l\'offline'; });
   };
+
+  // bring old saves up to date by themselves, one at a time, whenever there is network
+  var refreshing = false;
+  function refreshOffline() {
+    if (refreshing || !navigator.onLine) return;
+    var changed = false;
+    Object.keys(offline).forEach(function (id) {
+      // old saved areas did not keep their borders: they cannot be downloaded again
+      if (id.indexOf('area-') === 0 && !offline[id].line) { delete offline[id]; changed = true; }
+    });
+    if (changed) save('offline', offline);
+    var todo = Object.keys(offline).filter(function (id) { return !isSaved(id); });
+    if (!todo.length) return;
+    refreshing = true;
+    var fixed = 0;
+    function next() {
+      if (!todo.length || !navigator.onLine) {
+        refreshing = false;
+        if (fixed) toast(fixed === 1 ? 'Mappa offline aggiornata.' : fixed + ' mappe offline aggiornate.', 3500);
+        if (current === 'mine') openMine();
+        return;
+      }
+      if (saving) { setTimeout(next, 5000); return; }
+      var id = todo.shift(), o = offline[id];
+      var job;
+      if (id.indexOf('area-') === 0) job = vectorTemplate().then(function (vt) {
+        saving = { id: 'area', pct: 0 };
+        return download(offlineUrls(o.line, vt, true).slice(0, 4000), function () {}).then(function (res) {
+          saving = null;
+          var ok = vt && res.failed <= res.total * 0.03;
+          if (ok) { o.v = OFFLINE_V; o.tiles = res.done; o.at = Date.now(); save('offline', offline); }
+          return ok;
+        });
+      }).catch(function () { saving = null; return false; });
+      else {
+        var r = routes[id];
+        job = r && r.line && r.line.length ? Promise.resolve(r) : isNaN(+id) ? Promise.resolve(null) : fetchRoute(+id).then(function (x) { routes[id] = x; saveRoutes(); return x; }, function () { return null; });
+        job = job.then(function (rr) { return rr ? saveOffline(rr, null, true) : false; });
+      }
+      job.then(function (ok) { if (ok) fixed++; next(); });
+    }
+    next();
+  }
+  setTimeout(refreshOffline, 3000);
+  window.addEventListener('online', function () { setTimeout(refreshOffline, 2000); });
 
   // ---------------- start ----------------
   renderLayers();

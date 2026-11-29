@@ -1,5 +1,5 @@
 // Sentieri: offline support.
-var VERSION = 'c12';
+var VERSION = 'c13';
 var SHELL = 'compagno-' + VERSION;
 var TILES = 'tiles-v3';
 var DATA = 'data-v1';
