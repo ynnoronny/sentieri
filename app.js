@@ -332,20 +332,24 @@
   }
   function renderMini() {
     var svg = $('miniSvg'), box = svg.getBoundingClientRect();
-    var W = Math.max(200, box.width || 350), H = Math.max(120, box.height || 190), pad = 22;
+    var W = Math.max(200, box.width || 350), H = Math.max(120, box.height || 190);
     var r = walk.r, line = r.line, css = getComputedStyle(document.documentElement);
-    var cFg = css.getPropertyValue('--fg').trim(), cBg = css.getPropertyValue('--bg').trim(), cDim = css.getPropertyValue('--dim').trim();
+    var cFg = css.getPropertyValue('--fg').trim(), cBg = css.getPropertyValue('--bg').trim(), cDim = css.getPropertyValue('--dim').trim(), cCard2 = css.getPropertyValue('--card2').trim();
+    var hasProf = walk.prof && walk.prof.length > 2;
+    // left: the trail seen from above; right: the climb, with you on it
+    var mapW = hasProf ? Math.round(Math.min(W * 0.44, H + 10)) : W;
+    var pad = 18;
     var b = bboxOf(line, 0), lat0 = (b[0] + b[2]) / 2, kx = Math.cos(lat0 * Math.PI / 180);
     var sx = (b[3] - b[1]) * kx || 1e-6, sy = (b[2] - b[0]) || 1e-6;
-    var sc = Math.min((W - pad * 2) / sx, (H - pad * 2) / sy);
-    var ox = (W - sx * sc) / 2, oy = (H - sy * sc) / 2;
+    var sc = Math.min((mapW - pad * 2) / sx, (H - pad * 2) / sy);
+    var ox = (mapW - sx * sc) / 2, oy = (H - sy * sc) / 2;
     function P(p) { return [ox + (p[1] - b[1]) * kx * sc, oy + (b[2] - p[0]) * sc]; }
     function path(pts) { return pts.map(function (p, i) { var q = P(p); return (i ? 'L' : 'M') + q[0].toFixed(1) + ' ' + q[1].toFixed(1); }).join(''); }
     var cum = walk.cum, cut = 0;
     while (cut < cum.length && cum[cut] < walk.along) cut++;
     var here = G.pointAt(line, cum, walk.along);
-    var a = line.slice(0, cut).concat([here]), z = [here].concat(line.slice(cut));
-    var done = walk.dir > 0 ? a : z, todo = walk.dir > 0 ? z : a;
+    var a1 = line.slice(0, cut).concat([here]), z1 = [here].concat(line.slice(cut));
+    var done = walk.dir > 0 ? a1 : z1, todo = walk.dir > 0 ? z1 : a1;
     var html = '';
     if (done.length > 1) html += '<path d="' + path(done) + '" fill="none" stroke="' + cDim + '" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>';
     if (todo.length > 1) html += '<path d="' + path(todo) + '" fill="none" stroke="#d3352b" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>';
@@ -360,6 +364,35 @@
     if (lastPos && walk.off != null && walk.off < 3000) {
       var me = P(lastPos);
       html += '<circle cx="' + me[0] + '" cy="' + me[1] + '" r="15" fill="#4c8fe8" fill-opacity=".22"/><circle cx="' + me[0] + '" cy="' + me[1] + '" r="6.5" fill="#1a6fe8" stroke="' + cBg + '" stroke-width="2.5"/>';
+    }
+    if (hasProf) {
+      var len = walk.len, x0 = mapW + 8, x1 = W - 14, y0 = 30, y1 = H - 30;
+      var pr = walk.dir > 0 ? walk.prof : walk.prof.map(function (q) { return { along: len - q.along, ele: q.ele }; }).reverse();
+      var mn = Infinity, mx = -Infinity;
+      pr.forEach(function (q) { mn = Math.min(mn, q.ele); mx = Math.max(mx, q.ele); });
+      var span = Math.max(60, mx - mn);
+      var X = function (al) { return x0 + (al / len) * (x1 - x0); }, Y = function (el) { return y1 - ((el - mn) / span) * (y1 - y0); };
+      var myA = walk.dir > 0 ? walk.along : len - walk.along;
+      var eleAt = function (al) {
+        for (var i = 1; i < pr.length; i++) if (pr[i].along >= al) { var t = (al - pr[i - 1].along) / ((pr[i].along - pr[i - 1].along) || 1); return pr[i - 1].ele + t * (pr[i].ele - pr[i - 1].ele); }
+        return pr[pr.length - 1].ele;
+      };
+      var pts = pr.map(function (q) { return [X(q.along), Y(q.ele)]; });
+      var area = 'M' + pts.map(function (q) { return q[0].toFixed(1) + ' ' + q[1].toFixed(1); }).join('L') + 'L' + x1 + ' ' + y1 + 'L' + x0 + ' ' + y1 + 'Z';
+      html += '<path d="' + area + '" fill="' + cCard2 + '"/>';
+      var donePts = pr.filter(function (q) { return q.along <= myA; }).map(function (q) { return [X(q.along), Y(q.ele)]; }).concat([[X(myA), Y(eleAt(myA))]]);
+      var todoPts = [[X(myA), Y(eleAt(myA))]].concat(pr.filter(function (q) { return q.along > myA; }).map(function (q) { return [X(q.along), Y(q.ele)]; }));
+      var pl = function (ps) { return 'M' + ps.map(function (q) { return q[0].toFixed(1) + ' ' + q[1].toFixed(1); }).join('L'); };
+      if (donePts.length > 1) html += '<path d="' + pl(donePts) + '" fill="none" stroke="' + cDim + '" stroke-width="2.5" stroke-linejoin="round"/>';
+      if (todoPts.length > 1) html += '<path d="' + pl(todoPts) + '" fill="none" stroke="#d3352b" stroke-width="3" stroke-linejoin="round"/>';
+      var mxX = X(myA), myY = Y(eleAt(myA));
+      html += '<line x1="' + mxX + '" y1="' + y0 + '" x2="' + mxX + '" y2="' + y1 + '" stroke="#1a6fe8" stroke-width="1.5" stroke-dasharray="3 3"/>';
+      html += '<circle cx="' + mxX + '" cy="' + myY + '" r="6" fill="#1a6fe8" stroke="' + cBg + '" stroke-width="2.5"/>';
+      var tx = 'font-family="Barlow, sans-serif" font-size="12" fill="' + cDim + '"';
+      html += '<text x="' + x0 + '" y="' + (y0 - 12) + '" ' + tx + '>' + Math.round(mx) + ' m</text>';
+      html += '<text x="' + x0 + '" y="' + (y1 + 18) + '" ' + tx + '>' + Math.round(mn) + ' m</text>';
+      var myTxt = 'Sei a ' + Math.round(eleAt(myA)) + ' m';
+      html += '<text x="' + x1 + '" y="' + (y1 + 18) + '" text-anchor="end" font-family="Barlow, sans-serif" font-size="12.5" font-weight="600" fill="' + cFg + '">' + myTxt + '</text>';
     }
     svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
     svg.innerHTML = html;
@@ -504,7 +537,40 @@
       place.textContent = bits.join(' · ');
     }
     paint(lastPos);
-    fix(paint, true);
+    $('sosHut').hidden = true;
+    fix(function (p) { paint(p); nearestHut(p || lastPos); }, true);
+  }
+  var HUT_ICON = '<svg viewBox="0 0 24 24" width="26" height="26" class="ic" aria-hidden="true"><path d="M3 11l9-7 9 7M5 10v10h14V10"/></svg>';
+  function paintHut(h, me) {
+    var d = G.dist(me, h.ll), box = $('sosHut');
+    var how = h.alongD != null ? kmTxt(h.alongD) + ' lungo il sentiero' : kmTxt(d) + ' in linea d\'aria verso ' + bearingTxt(me, h.ll);
+    box.innerHTML = HUT_ICON + '<div class="t"><span>' + (h.type === 'shelter' ? 'Riparo più vicino' : 'Rifugio più vicino') + '</span><b>' + esc(h.name || (h.type === 'shelter' ? 'Riparo' : 'Rifugio')) + '</b><span>' + esc(how) + '</span></div>';
+    box.hidden = false;
+  }
+  // nearest hut: from the trail you are walking (works offline), else from OpenStreetMap
+  function nearestHut(me) {
+    if (!me) return;
+    var w = activeRoute() ? computeWalk(me) : null, best = null;
+    if (w && w.off != null && w.off < 500) {
+      w.ahead.concat((w.r.pois || []).map(function (p) { return { p: p, d: (p.along - w.along) * w.dir }; }).filter(function (x) { return x.d < 0; }))
+        .forEach(function (x) {
+          if (x.p.type !== 'hut' && x.p.type !== 'shelter') return;
+          var ad = Math.abs(x.d);
+          if (!best || ad < best.alongD) best = { name: x.p.name, type: x.p.type, ll: x.p.ll, alongD: ad };
+        });
+    }
+    if (best) { paintHut(best, me); return; }
+    var b = bboxOf([me], 10000).map(function (v) { return v.toFixed(4); }).join(',');
+    getJSON(OVERPASS + '?data=' + encodeURIComponent('[out:json][timeout:15];nwr["tourism"~"^(alpine_hut|wilderness_hut)$"](' + b + ');nwr["amenity"="shelter"](' + b + ');out center tags;'))
+      .then(function (res) {
+        var hut = null;
+        (res.elements || []).forEach(function (el) {
+          var ll = el.lat != null ? [el.lat, el.lon] : el.center ? [el.center.lat, el.center.lon] : null; if (!ll) return;
+          var t = el.tags || {}, type = t.amenity === 'shelter' ? 'shelter' : 'hut', d = G.dist(me, ll) * (type === 'shelter' ? 1.3 : 1);
+          if (!hut || d < hut.score) hut = { name: t.name || '', type: type, ll: ll, score: d };
+        });
+        if (hut && current === 'sos') paintHut(hut, me);
+      }).catch(function () {});
   }
   function sosText() {
     var p = lastPos; if (!p) return '';
@@ -910,8 +976,8 @@
   function cap(s) { s = String(s || ''); return s.charAt(0).toUpperCase() + s.slice(1); }
   function openZone(ll, label) {
     var body = $('zoneBody');
+    $('zName').textContent = label || 'Questa zona'; $('zSub').textContent = '';
     body.innerHTML =
-      '<div><h3 class="zname" id="zName">' + esc(label || 'Questa zona') + '</h3><div id="zSub" class="dim"></div></div>' +
       '<div id="zFacts" class="chips"><span class="chip">Cerco le informazioni…</span></div>' +
       '<button class="btn primary" id="zTrails">Sentieri qui intorno</button>' +
       '<section id="zWiki" class="stack"></section><section id="zNature" class="stack"></section>' +

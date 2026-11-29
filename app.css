@@ -129,7 +129,7 @@ h1.big { margin: 4px auto 0; font-family: var(--cond); font-weight: 600; font-si
 
 .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .stat { padding: 12px; border-radius: 14px; background: var(--card); min-width: 0; }
-.num { font-family: var(--cond); font-weight: 500; font-size: 32px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.num { font-family: var(--cond); font-weight: 500; font-size: 32px; line-height: 32px; height: 32px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .num small { font-size: 17px; color: var(--dim); }
 .lbl { font-size: 13.5px; color: var(--dim); margin-top: 4px; }
 
@@ -162,7 +162,9 @@ h1.big { margin: 4px auto 0; font-family: var(--cond); font-weight: 600; font-si
 .sign.mine { box-shadow: inset 0 0 0 2px var(--accent); }
 .sign .t { flex: 1; min-width: 0; }
 .sign .t b { display: block; font-size: 17px; font-weight: 600; }
-.sign .t span { font-size: 14px; color: var(--dim); }
+.sign .t span { display: block; font-size: 14px; color: var(--dim); }
+#sosHut { margin: 2px 0; }
+#sosHut .t b { font-size: 19px; }
 .card { padding: 14px 16px; border-radius: 18px; background: var(--card); }
 .card.text { font-size: 15.5px; line-height: 1.45; color: var(--fg2); margin: 0; }
 .card.text:empty { display: none; }

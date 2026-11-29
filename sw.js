@@ -1,9 +1,9 @@
 // Sentieri: offline support.
-var VERSION = 'c9';
+var VERSION = 'c10';
 var SHELL = 'compagno-' + VERSION;
 var TILES = 'tiles-v2';
 var DATA = 'data-v1';
-var FILES = ['./', 'index.html', 'app.css?v=9', 'geo.js?v=9', 'mapstyle.js?v=9', 'app.js?v=9', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
+var FILES = ['./', 'index.html', 'app.css?v=10', 'geo.js?v=10', 'mapstyle.js?v=10', 'app.js?v=10', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'vendor/maplibre-gl.js', 'vendor/maplibre-gl.css', 'vendor/mlcontour.js'];
 
 self.addEventListener('install', function (e) {

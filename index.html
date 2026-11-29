@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=Barlow:wght@400;500;600&display=swap">
 <link rel="stylesheet" href="vendor/maplibre-gl.css">
-<link rel="stylesheet" href="app.css?v=9">
+<link rel="stylesheet" href="app.css?v=10">
 <script>try { if (JSON.parse(localStorage.getItem('s.sun'))) document.documentElement.setAttribute('data-sun', ''); } catch (e) {}</script>
 </head>
 <body>
@@ -100,7 +100,7 @@
     </div>
 
     <div id="pane-zone" class="pane" hidden>
-      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><h2>La zona</h2></div>
+      <div class="phead"><button class="iconbtn" data-back aria-label="Indietro"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div class="grow"><h2 id="zName">Questa zona</h2><div id="zSub" class="dim small"></div></div></div>
       <div id="zoneBody" class="stack"></div>
     </div>
 
@@ -198,6 +198,7 @@
   <h1 class="big">La tua posizione</h1>
   <div id="sosCoords" class="coords">Cerco la posizione…</div>
   <div id="sosPlace" class="dim"></div>
+  <div id="sosHut" class="sign" hidden></div>
   <div class="stack">
     <a class="btn danger" href="tel:112">Chiama il 112</a>
     <button id="sosShare" class="btn">Manda la posizione</button>
@@ -210,8 +211,8 @@
 
 <script src="vendor/maplibre-gl.js"></script>
 <script src="vendor/mlcontour.js"></script>
-<script src="geo.js?v=9"></script>
-<script src="mapstyle.js?v=9"></script>
-<script src="app.js?v=9"></script>
+<script src="geo.js?v=10"></script>
+<script src="mapstyle.js?v=10"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
